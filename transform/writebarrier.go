@@ -73,6 +73,18 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 	}
 	bulkType := bulk.GlobalValueType()
 
+	// Each barrier first publishes the range it is about to write in two
+	// thread-local variables, so that a collector that stops this thread between
+	// the barrier and the store can log the field itself (DESIGN.md, section 3).
+	// The Go runtime declares the variables; they become thread-local here.
+	pendingAddr := mod.NamedGlobal("runtime.gcPendingAddr")
+	pendingSize := mod.NamedGlobal("runtime.gcPendingSize")
+	if pendingAddr.IsNil() || pendingSize.IsNil() {
+		return stats, errors.New("write barrier requested but runtime.gcPendingAddr/gcPendingSize are missing")
+	}
+	pendingAddr.SetThreadLocal(true)
+	pendingSize.SetThreadLocal(true)
+
 	ctx := mod.Context()
 	// The fast path must be inlined at every store, and the slow path must not
 	// be, whatever the optimization level.
@@ -89,6 +101,12 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 	targetData := llvm.NewTargetData(mod.DataLayout())
 	defer targetData.Dispose()
 	i8 := ctx.Int8Type()
+	// The stop handler that reads the pending range is invisible to LLVM. The
+	// stores are volatile so LLVM cannot drop them as dead, and an empty inline
+	// asm statement with a memory clobber after them stops LLVM from moving the
+	// guarded store above them.
+	asmType := llvm.FunctionType(ctx.VoidType(), nil, false)
+	compilerBarrier := llvm.InlineAsm(asmType, "", "~{memory}", true, false, 0, false)
 	intptr := ctx.IntType(targetData.PointerSize() * 8) // not IntPtrType(): that one belongs to the global context
 
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
@@ -156,6 +174,12 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 				work = append(work, p)
 			}
 		}
+		publish := func(addr, size llvm.Value) {
+			a := builder.CreatePtrToInt(addr, intptr, "wb.pending")
+			builder.CreateStore(a, pendingAddr).SetVolatile(true)
+			builder.CreateStore(size, pendingSize).SetVolatile(true)
+			builder.CreateCall(asmType, compilerBarrier, nil, "")
+		}
 		for _, w := range work {
 			builder.SetInsertPointBefore(w.inst)
 			if !w.length.IsNil() {
@@ -163,6 +187,7 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 				if length.Type().IntTypeWidth() != intptr.IntTypeWidth() {
 					length = builder.CreateZExtOrBitCast(length, intptr, "wb.len")
 				}
+				publish(w.addr, length)
 				args := []llvm.Value{w.addr, length}
 				for _, pt := range bulkType.ParamTypes()[2:] {
 					args = append(args, llvm.Undef(pt))
@@ -176,6 +201,7 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 				if off != 0 {
 					fieldAddr = builder.CreateInBoundsGEP(i8, w.addr, []llvm.Value{llvm.ConstInt(intptr, off, false)}, "wb.field")
 				}
+				publish(fieldAddr, llvm.ConstInt(intptr, uint64(targetData.PointerSize()), false))
 				args := []llvm.Value{fieldAddr}
 				// Functions may carry trailing parameters (such as a closure
 				// context); the barrier has no use for them.

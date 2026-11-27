@@ -12,4 +12,3 @@ func initCheck()                                         {}
 func barrierSnapshot()                                   {}
 func barrierCheck()                                      {}
 func checkRecordLayout(g uintptr, layout unsafe.Pointer) {}
-func checkNotePending(addr, size uintptr)                {}

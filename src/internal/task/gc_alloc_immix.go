@@ -21,7 +21,8 @@ type GCAlloc struct {
 	Mallocs, RawBytes, Bytes uint64
 	Stress                   uint64
 
-	// Used only by the barrier coverage checker (-tags=gccheck): the range most
-	// recently passed through the write barrier by this thread.
+	// The range this thread most recently passed through the write barrier,
+	// copied from its thread-local variables when the collector stops it. See
+	// barrierPrelog in runtime/gc_immix_barrier.go.
 	PendingAddr, PendingSize uintptr
 }

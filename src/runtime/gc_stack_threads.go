@@ -24,6 +24,13 @@ func scanstack(sp uintptr) {
 	markRoots(sp, task.StackTop())
 }
 
+// Called by internal/task on every thread the collector stopped, on that thread.
+//
+//go:linkname gcThreadStopped internal/task.gcThreadStopped
+func gcThreadStopped() {
+	gcOnThreadStop()
+}
+
 func gcResumeWorld() {
 	task.GCResumeWorld()
 }

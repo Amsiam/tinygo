@@ -99,18 +99,19 @@ func TestImmixBarrierCoverageChecker(t *testing.T) {
 	}
 }
 
-// TestImmixBarrierRaceIsExcused checks that the coverage checker tells the
-// barrier/store race (a thread stopped between its barrier and its store) apart
-// from a missing barrier. The program only does correctly barriered stores; the
-// gccheckdelay tag widens the window so that the race happens in nearly every
-// run, and the checker must not abort.
-func TestImmixBarrierRaceIsExcused(t *testing.T) {
+// TestImmixBarrierRaceIsClosed checks the fix for the barrier/store race (a
+// thread stopped by the collector between its barrier and its store). The program
+// only does correctly barriered stores; the gccheckdelay tag widens the window so
+// that the race happens in nearly every run. The collector must log the pending
+// field itself (barrierPrelog), so the coverage checker, which has no excuse for
+// this, must not abort. Without the fix this program aborts in about 7 of 12 runs.
+func TestImmixBarrierRaceIsClosed(t *testing.T) {
 	t.Parallel()
 	skipUnlessImmixHost(t)
 	for run := 0; run < 5; run++ {
 		out, err := immixBarrierOutput(t, "testdata/gcimmix-barrier-race/main.go", nil, "gcbarrier", "gccheck", "gccheckdelay")
 		if err != nil || !strings.Contains(out, "PASS") || strings.Contains(out, "missed write barrier") {
-			t.Fatalf("run %d: the checker aborted on the known race (err=%v):\n%s", run, err, out)
+			t.Fatalf("run %d: a store was lost across a collection (err=%v):\n%s", run, err, out)
 		}
 	}
 }

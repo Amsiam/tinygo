@@ -7,9 +7,12 @@
 // atomicity problem (milestone M5), not a missing barrier.
 //
 // With -tags=gccheckdelay every barrier spins before its store, which makes that
-// window large. The coverage checker must classify those writes as the known
-// race and not abort: without the checker's excuse this program aborts almost
-// every run, with it never.
+// window large. The collector closes the race: every barrier publishes the range
+// it is about to write in thread-local variables, the stop handler copies them
+// into the task record, and the pause logs those fields itself for the next epoch
+// (barrierPrelog in runtime/gc_immix_barrier.go). The coverage checker has no
+// excuse for this race, so the program must not abort. Without the fix it aborts
+// in about 7 of 12 runs.
 package main
 
 import (

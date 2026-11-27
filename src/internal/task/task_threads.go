@@ -325,12 +325,20 @@ func markRoots(start, end uintptr)
 // Scan globals, implemented in the runtime package.
 func gcScanGlobals()
 
+// Called on a thread that was just stopped for a garbage collection, implemented
+// in the runtime package.
+func gcThreadStopped()
+
 var stackScanLock PMutex
 
 //export tinygo_task_gc_pause
 func tingyo_task_gc_pause(sig int32) {
 	// Write the entrty stack pointer to the state.
 	Current().state.stackBottom = uintptr(stacksave())
+
+	// Let the garbage collector read this thread's thread-local state: the
+	// collector cannot read it from another thread.
+	gcThreadStopped()
 
 	// Notify the GC that we are stopped.
 	scanWaitGroup.done()

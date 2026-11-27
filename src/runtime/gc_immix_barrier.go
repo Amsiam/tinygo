@@ -31,6 +31,7 @@ package runtime
 // field, and stores made by the runtime itself (bulk barriers, next step).
 
 import (
+	"internal/task"
 	"math/bits"
 	"sync/atomic"
 	"unsafe"
@@ -70,9 +71,6 @@ func barrierHeapGrew() { gcHeapSpan = heapBlocks << blockShift }
 //
 //go:inline
 func gcWriteBarrier(addr unsafe.Pointer) {
-	if gcCheck {
-		checkNotePending(uintptr(addr), unsafe.Sizeof(uintptr(0)))
-	}
 	off := uintptr(addr) - heapBase
 	if off < gcHeapSpan {
 		w := *(*uint64)(unsafe.Add(unloggedBits, (off>>9)<<3))
@@ -94,17 +92,29 @@ func gcWriteBarrierSlow(addr unsafe.Pointer) {
 // is still unlogged.
 func barrierLogWord(i uintptr) {
 	mask := uint64(1) << (i & 63)
+	addr := heapBase + i<<3
+	// Read the old value BEFORE clearing the bit. Once the bit is clear, another
+	// thread that checks the same field skips logging and may store at once, so a
+	// read after the clear could see its new value instead of the old one. Read
+	// first, the value cannot have changed yet: every store to this field is
+	// preceded by a barrier that, if the bit is still set, also reads it first.
+	old := *(*uintptr)(unsafe.Pointer(addr))
 	// Clearing the bit atomically makes exactly one thread the logger.
 	if atomic.AndUint64(bmWord(unloggedBits, i), ^mask)&mask == 0 {
 		return
 	}
+	barrierAppend(addr, old)
+}
+
+// barrierAppend adds an entry to the log.
+func barrierAppend(addr, old uintptr) {
 	n := atomic.AddUint64(&barrierTop, 1) - 1
 	if n >= barrierLogEntries {
 		runtimeFatal("gc: write barrier log overflow")
 	}
 	e := (*barrierEntry)(unsafe.Add(barrierLog, uintptr(n)*unsafe.Sizeof(barrierEntry{})))
-	e.addr = heapBase + i<<3
-	e.old = *(*uintptr)(unsafe.Pointer(e.addr))
+	e.addr = addr
+	e.old = old
 	atomic.AddUint64(&barrierSlowN, 1)
 }
 
@@ -123,9 +133,6 @@ func barrierLogWord(i uintptr) {
 //
 //go:inline
 func gcBulkWriteBarrier(dst unsafe.Pointer, size uintptr) {
-	if gcCheck {
-		checkNotePending(uintptr(dst), size)
-	}
 	off := uintptr(dst) - heapBase
 	if size == 0 || off >= gcHeapSpan {
 		return
@@ -221,7 +228,70 @@ func barrierEpochEnd() {
 	}
 	atomic.StoreUint64(&barrierTop, 0)
 	atomic.StoreUint64(&barrierSlowN, 0)
+	// The stores that threads were in the middle of must be logged in the epoch
+	// that starts now, before the checker takes its snapshot.
+	barrierPrelog()
 	if gcCheck {
 		barrierSnapshot()
 	}
+}
+
+// The barrier/store race and how it is closed (milestone M5, DESIGN.md section 3).
+//
+// A thread can be stopped by the collector after it passed the barrier but before
+// its store. The epoch then ends and the field is marked unlogged again; the
+// thread's store lands in the new epoch without being logged. For reference
+// counting that loses the increment of the new referent.
+//
+// Every barrier (the pass emits this, see transform/writebarrier.go) first
+// publishes the range it is about to write in two thread-local variables. The
+// stop handler of a stopped thread copies them into its task record
+// (gcOnThreadStop). At the end of every collection barrierPrelog logs those
+// fields itself for the new epoch and leaves their unlogged bits clear. That is
+// exact in both cases: if the store had not happened, the entry holds the old
+// value and the late store is seen at the next pause; if it had, the entry holds
+// the value the field has now, which gets one increment and one decrement that
+// cancel. A field is only touched if its bit would otherwise be unlogged, so
+// young objects and non-pointer words cost nothing.
+var (
+	gcPendingAddr uintptr // thread-local (the pass marks it): field range of this thread's latest barrier
+	gcPendingSize uintptr // thread-local
+)
+
+// gcOnThreadStop runs on the stopped thread itself, in the stop signal handler
+// (and on the collecting thread, which has no handler), and records its
+// thread-local pending range in its task record.
+func gcOnThreadStop() {
+	if a := task.CurrentGCAlloc(); a != nil {
+		a.PendingAddr, a.PendingSize = gcPendingAddr, gcPendingSize
+	}
+}
+
+// barrierPrelogThread logs the unlogged fields of one thread's pending range.
+func barrierPrelogThread(a *task.GCAlloc) {
+	if a.PendingSize == 0 {
+		return
+	}
+	lo := a.PendingAddr
+	if lo < heapBase || lo-heapBase >= gcHeapSpan {
+		return
+	}
+	hi := lo + a.PendingSize // exclusive
+	if hi > heapBase+gcHeapSpan {
+		hi = heapBase + gcHeapSpan
+	}
+	// The world is stopped, so plain reads and writes are fine here.
+	for w := lo &^ 7; w < hi; w += 8 {
+		i := (w - heapBase) >> 3
+		if bmGet(unloggedBits, i) {
+			bmClear(unloggedBits, i)
+			barrierAppend(w, *(*uintptr)(unsafe.Pointer(w)))
+		}
+	}
+}
+
+// barrierPrelog is called at the end of a collection with the world stopped.
+func barrierPrelog() {
+	gcOnThreadStop() // the collecting thread was not stopped by the handler
+	task.ForEachGCAllocStopped(barrierPrelogThread)
 }

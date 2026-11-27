@@ -81,6 +81,18 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 		}
 	}
 	exported := exportFunctions(mod, usedFunctions)
+	if config.NeedsWriteBarrier() {
+		// The barrier pass stores to these thread-local variables, but until it
+		// runs nothing does, so LLVM would fold their loads to the initial value
+		// and delete them. Keep them alive.
+		var keep []llvm.Value
+		for _, name := range []string{"runtime.gcPendingAddr", "runtime.gcPendingSize"} {
+			if g := mod.NamedGlobal(name); !g.IsNil() {
+				keep = append(keep, g)
+			}
+		}
+		llvmutil.AppendToGlobal(mod, "llvm.used", keep...)
+	}
 
 	if errs := CheckNoRuntime(mod); len(errs) != 0 {
 		return errs
