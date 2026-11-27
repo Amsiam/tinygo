@@ -33,9 +33,10 @@ package runtime
 //   - blockState: one byte per block.
 //
 // Deviations from the paper, all deliberate for this milestone:
-//   - Allocation uses one global bump allocator under gcLock rather than one
-//     per thread. The allocator state is a handful of globals so it can be
-//     made thread-local later.
+//   - Each thread bump-allocates in its own hole without any lock (state in
+//     task.GCAlloc, stored in the thread's Task). Taking a new hole or block,
+//     medium and large objects, and collections take gcLock. The paper uses
+//     thread-local allocators the same way (section 3.2).
 //   - Objects are scanned conservatively. Only objects allocated with the
 //     NoPtrs layout are skipped (noscan bit).
 //   - Finalizers (runtime.SetFinalizer) are not supported (no-op).
@@ -45,6 +46,7 @@ import (
 	"internal/gclayout"
 	"internal/task"
 	"math/bits"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -93,11 +95,10 @@ var (
 	markTop      uintptr
 	markOverflow bool
 
-	// Allocator state. Protected by gcLock.
-	curPtr, curLimit uintptr // current hole
-	curBlock         uintptr
-	curActive        bool
-	curLine          uintptr // next line to look at in curBlock
+	// Allocator state shared by all threads. Protected by gcLock. The per-thread
+	// holes live in task.GCAlloc; globalAlloc is used by code that runs before
+	// the calling thread has a task (and in non-threaded builds).
+	globalAlloc      task.GCAlloc
 	ovfPtr, ovfLimit uintptr // overflow block for medium objects
 	recycleCursor    uintptr
 	freeCursor       uintptr
@@ -126,12 +127,23 @@ func bmGet(bm unsafe.Pointer, i uintptr) bool {
 	return *bmWord(bm, i)>>(i&63)&1 != 0
 }
 
+// bmSet and bmClear are for the stopped world (collector) only.
 func bmSet(bm unsafe.Pointer, i uintptr) {
 	*bmWord(bm, i) |= 1 << (i & 63)
 }
 
 func bmClear(bm unsafe.Pointer, i uintptr) {
 	*bmWord(bm, i) &^= 1 << (i & 63)
+}
+
+// Threads register their objects concurrently and bitmap words are shared
+// between neighbouring holes, so the mutator side uses atomic updates.
+func bmSetAtomic(bm unsafe.Pointer, i uintptr) {
+	atomic.OrUint64(bmWord(bm, i), 1<<(i&63))
+}
+
+func bmClearAtomic(bm unsafe.Pointer, i uintptr) {
+	atomic.AndUint64(bmWord(bm, i), ^(uint64(1) << (i & 63)))
 }
 
 // bmNext returns the lowest set bit in [i, hi].
@@ -234,26 +246,27 @@ func nextBlockWith(state uint8, cursor *uintptr) (uintptr, bool) {
 	return 0, false
 }
 
-// nextHole makes the bump allocator point at the next run of free lines.
+// nextHole makes a's bump allocator point at the next run of free lines.
 // It reports false when there is no recyclable or free block left.
-func nextHole() bool {
+func nextHole(a *task.GCAlloc) bool {
 	for {
-		if curActive {
-			l := curLine
-			for l < linesPerBlock && lineMark(curBlock, l) != 0 {
+		if a.Active {
+			l := a.Line
+			for l < linesPerBlock && lineMark(a.Block, l) != 0 {
 				l++
 			}
 			if l < linesPerBlock {
 				start := l
-				for l < linesPerBlock && lineMark(curBlock, l) == 0 {
+				for l < linesPerBlock && lineMark(a.Block, l) == 0 {
 					l++
 				}
-				curLine = l
-				curPtr = blockAddr(curBlock) + start<<lineShift
-				curLimit = blockAddr(curBlock) + l<<lineShift
+				a.Line = l
+				a.Ptr = blockAddr(a.Block) + start<<lineShift
+				a.HoleStart = a.Ptr
+				a.Limit = blockAddr(a.Block) + l<<lineShift
 				return true
 			}
-			curActive = false // block exhausted; stays blockInUse until the next GC
+			a.Active = false // block exhausted; stays blockInUse until the next GC
 		}
 		b, ok := nextBlockWith(blockRecycle, &recycleCursor)
 		if !ok {
@@ -263,18 +276,18 @@ func nextHole() bool {
 			}
 		}
 		setBlockState(b, blockInUse)
-		curBlock = b
-		curLine = 0
-		curActive = true
+		a.Block = b
+		a.Line = 0
+		a.Active = true
 	}
 }
 
 // allocSmall allocates size bytes (a multiple of the granule size, at most
-// maxSmallSize). It returns 0 if the heap has no room.
-func allocSmall(size uintptr) uintptr {
-	if curPtr+size <= curLimit {
-		p := curPtr
-		curPtr += size
+// maxSmallSize) for the thread owning a. It returns 0 if the heap has no room.
+func allocSmall(a *task.GCAlloc, size uintptr) uintptr {
+	if a.Ptr+size <= a.Limit {
+		p := a.Ptr
+		a.Ptr += size
 		return p
 	}
 	if size > lineSize {
@@ -292,10 +305,10 @@ func allocSmall(size uintptr) uintptr {
 		ovfPtr += size
 		return p
 	}
-	for nextHole() {
-		if curPtr+size <= curLimit {
-			p := curPtr
-			curPtr += size
+	for nextHole(a) {
+		if a.Ptr+size <= a.Limit {
+			p := a.Ptr
+			a.Ptr += size
 			return p
 		}
 	}
@@ -324,6 +337,20 @@ func allocLarge(size uintptr) uintptr {
 	return 0
 }
 
+// registerObject publishes a new object in the side metadata. The order
+// matters: a thread can be stopped by the collector between any two of these
+// stores. noscan and end are set before start, so an object whose start bit is
+// not set yet is simply invisible (its hole is reserved, see reserveHole) and
+// one with a start bit is complete.
+func registerObject(addr, size uintptr, layout unsafe.Pointer) {
+	g := (addr - heapBase) >> granuleShift
+	if layout == gclayout.NoPtrs.AsPtr() {
+		bmSetAtomic(noscanBits, g)
+	}
+	bmSetAtomic(endBits, g+size>>granuleShift-1)
+	bmSetAtomic(startBits, g)
+}
+
 // alloc returns size zeroed bytes. layout is only used to detect pointer-free
 // objects. It may run a garbage collection or grow the heap.
 //
@@ -337,25 +364,58 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 		runtimeFatal("out of memory")
 	}
 
+	a := task.CurrentGCAlloc()
+	forceGC := false
+	if a != nil && rounded <= maxSmallSize {
+		if gcStressInterval != 0 {
+			a.Stress++
+			if a.Stress >= gcStressInterval {
+				a.Stress = 0
+				forceGC = true
+			}
+		}
+		// Fast path: bump allocation in this thread's hole, no lock.
+		if p := a.Ptr; !forceGC && p+rounded <= a.Limit {
+			a.Ptr = p + rounded
+			a.Mallocs++
+			a.RawBytes += uint64(size)
+			a.Bytes += uint64(rounded)
+			registerObject(p, rounded, layout)
+			memzero(unsafe.Pointer(p), rounded)
+			return unsafe.Pointer(p)
+		}
+	}
+	return allocSlow(a, size, rounded, layout, forceGC)
+}
+
+// allocSlow handles everything that needs the heap lock: getting a new hole or
+// block, medium and large objects, collections and heap growth.
+func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, forceGC bool) unsafe.Pointer {
 	gcLock.Lock()
+	if a == nil {
+		a = &globalAlloc
+		if gcStressInterval != 0 {
+			stressCounter++
+			if stressCounter >= gcStressInterval {
+				stressCounter = 0
+				forceGC = true
+			}
+		}
+	}
 	gcTotalAlloc += uint64(size)
 	gcMallocs++
 	sinceBytes += uint64(rounded)
 	sinceObjects++
 
-	if gcStressInterval != 0 {
-		stressCounter++
-		if stressCounter >= gcStressInterval {
-			stressCounter = 0
-			runGC()
-		}
+	if forceGC {
+		runGC()
 	}
 
 	var addr uintptr
 	ranGC := false
 	for {
 		if rounded <= maxSmallSize {
-			addr = allocSmall(rounded)
+			addr = allocSmall(a, rounded)
 		} else {
 			addr = allocLarge(rounded)
 		}
@@ -380,12 +440,7 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 		runtimeFatal("out of memory")
 	}
 
-	g := (addr - heapBase) >> granuleShift
-	bmSet(startBits, g)
-	bmSet(endBits, g+rounded>>granuleShift-1)
-	if layout == gclayout.NoPtrs.AsPtr() {
-		bmSet(noscanBits, g)
-	}
+	registerObject(addr, rounded, layout)
 	gcLock.Unlock()
 
 	memzero(unsafe.Pointer(addr), rounded)
@@ -398,9 +453,7 @@ func allocManual(size uintptr) unsafe.Pointer {
 		return alloc_zero(size, gclayout.NoPtrs.AsPtr())
 	}
 	ptr := alloc(size, gclayout.NoPtrs.AsPtr())
-	gcLock.Lock()
-	bmSet(pinBits, (uintptr(ptr)-heapBase)>>granuleShift)
-	gcLock.Unlock()
+	bmSetAtomic(pinBits, (uintptr(ptr)-heapBase)>>granuleShift)
 	return ptr
 }
 
@@ -416,7 +469,7 @@ func free(ptr unsafe.Pointer) {
 		gcLock.Unlock()
 		runtimeFatal("free: invalid pointer")
 	}
-	bmClear(pinBits, (addr-heapBase)>>granuleShift)
+	bmClearAtomic(pinBits, (addr-heapBase)>>granuleShift)
 	gcLock.Unlock()
 }
 
@@ -560,10 +613,13 @@ func GC() {
 
 // runGC does a stop-the-world mark-region collection and returns the number of
 // free bytes afterwards. gcLock must be held.
+//
+// The world stays stopped until the sweep is done: threads allocate without
+// the lock, so letting them run would race with the sweep on the bitmaps.
 func runGC() (freeBytes uintptr) {
-	// All allocation regions are abandoned; the sweep recomputes which lines
-	// of those blocks are really in use.
-	curPtr, curLimit, curActive = 0, 0, false
+	// The global allocator and the overflow block are abandoned; the sweep
+	// recomputes which of their lines are really in use.
+	globalAlloc = task.GCAlloc{}
 	ovfPtr, ovfLimit = 0, 0
 	memzero(lineMarks, heapBlocks*linesPerBlock)
 
@@ -572,12 +628,14 @@ func runGC() (freeBytes uintptr) {
 	if gcVerify {
 		verifyMarked()
 	}
-	gcResumeWorld()
+
+	// Per-thread allocators: fold statistics and reserve current holes.
+	sinceBytes, sinceObjects = 0, 0
+	task.ForEachGCAllocStopped(finishThread)
 
 	freeBytes = sweep()
 	recycleCursor, freeCursor = 0, 0
 	gcNumGC++
-	sinceBytes, sinceObjects = 0, 0
 
 	if gcVerify {
 		verifyHeap()
@@ -586,7 +644,28 @@ func runGC() (freeBytes uintptr) {
 		print("gc: n=", gcNumGC, " live=", uint(liveBytes), " objects=", uint(liveObjects),
 			" free=", uint(freeBytes), " heap=", uint(heapBlocks<<blockShift), "\n")
 	}
+	gcResumeWorld()
 	return freeBytes
+}
+
+// finishThread runs for every thread while the world is stopped.
+//
+// The thread may have been stopped between bumping its pointer and setting the
+// object's start bit. Such an object is invisible to the collector, so its
+// memory must not be handed out again: the whole current hole is therefore
+// marked as in use (it is released at the next collection if the thread has
+// moved on). The thread's search position in its block is dropped, because the
+// block's remaining lines are free for everybody after this collection.
+func finishThread(a *task.GCAlloc) {
+	gcMallocs += a.Mallocs
+	gcTotalAlloc += a.RawBytes
+	a.Mallocs, a.RawBytes, a.Bytes = 0, 0, 0
+	a.Active = false
+	if a.Limit > a.HoleStart && isOnHeap(a.HoleStart) {
+		for l := (a.HoleStart - heapBase) >> lineShift; l < (a.Limit-heapBase)>>lineShift; l++ {
+			*(*uint8)(unsafe.Add(lineMarks, l)) = 1
+		}
+	}
 }
 
 // sweep reclaims unmarked objects and recomputes block states from the marks.
@@ -772,7 +851,9 @@ func ReadMemStats(m *MemStats) {
 	m.HeapSys = heapBytes
 	m.GCSys = m.Sys - heapBytes
 	m.HeapReleased = 0
-	inUse := liveBytes + sinceBytes
+	threadMallocs, threadRaw, threadBytes = 0, 0, 0
+	task.ForEachGCAlloc(sumThread)
+	inUse := liveBytes + sinceBytes + threadBytes
 	m.HeapInuse = inUse
 	m.HeapAlloc = inUse
 	m.Alloc = inUse
@@ -781,19 +862,27 @@ func ReadMemStats(m *MemStats) {
 	} else {
 		m.HeapIdle = 0
 	}
-	m.HeapObjects = liveObjects + sinceObjects
-	m.Mallocs = gcMallocs
-	m.Frees = gcMallocs - m.HeapObjects
-	m.TotalAlloc = gcTotalAlloc
+	m.HeapObjects = liveObjects + sinceObjects + threadMallocs
+	m.Mallocs = gcMallocs + threadMallocs
+	m.Frees = m.Mallocs - m.HeapObjects
+	m.TotalAlloc = gcTotalAlloc + threadRaw
 	m.NumGC = gcNumGC
 	gcLock.Unlock()
 }
 
+var threadMallocs, threadRaw, threadBytes uint64
+
+// sumThread adds the not yet folded statistics of one thread (ReadMemStats).
+func sumThread(a *task.GCAlloc) {
+	threadMallocs += a.Mallocs
+	threadRaw += a.RawBytes
+	threadBytes += a.Bytes
+}
+
 func mallocs() uint64 {
-	gcLock.Lock()
-	n := gcMallocs
-	gcLock.Unlock()
-	return n
+	var m MemStats
+	ReadMemStats(&m)
+	return m.Mallocs
 }
 
 // SetFinalizer is not supported by the immix collector yet; finalizers never run.
