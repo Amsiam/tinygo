@@ -1,4 +1,4 @@
-//go:build gc.conservative || gc.precise || gc.boehm
+//go:build gc.conservative || gc.precise || gc.boehm || gc.immix
 
 package runtime
 

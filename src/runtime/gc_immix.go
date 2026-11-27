@@ -39,7 +39,6 @@ package runtime
 //     thread-local allocators the same way (section 3.2).
 //   - Objects are scanned conservatively. Only objects allocated with the
 //     NoPtrs layout are skipped (noscan bit).
-//   - Finalizers (runtime.SetFinalizer) are not supported (no-op).
 //   - Linux/amd64 (64-bit) and a stop-the-world scheduler (threads/none) only.
 
 import (
@@ -443,6 +442,12 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 	registerObject(addr, rounded, layout)
 	gcLock.Unlock()
 
+	// If the collection above queued finalizers, run them now that gcLock is free.
+	if finalizersQueued {
+		finalizersQueued = false
+		wakeFinalizer()
+	}
+
 	memzero(unsafe.Pointer(addr), rounded)
 	return unsafe.Pointer(addr)
 }
@@ -617,6 +622,34 @@ func GC() {
 	gcLock.Lock()
 	runGC()
 	gcLock.Unlock()
+
+	// If the collection queued finalizers, run them now that gcLock is free.
+	if finalizersQueued {
+		finalizersQueued = false
+		wakeFinalizer()
+		waitForFinalizers()
+	}
+}
+
+// waitForFinalizers gives the finalizer thread a short, bounded time to run
+// what an explicit runtime.GC() just queued. Immix collects so fast that a
+// program calling runtime.GC() in a loop can otherwise outrun the finalizer
+// thread's wake-up by a wide margin. Go does not promise this, but nothing
+// forbids it; the bound keeps a blocking finalizer from stalling the caller.
+func waitForFinalizers() {
+	if !hasParallelism {
+		return // scheduler.none already drained inline in wakeFinalizer
+	}
+	deadline := nanotime() + 2e6 // 2 ms
+	for nanotime() < deadline {
+		gcLock.Lock()
+		done := finalizerPending == nil
+		gcLock.Unlock()
+		if done {
+			return
+		}
+		Gosched()
+	}
 }
 
 // runGC does a stop-the-world mark-region collection and returns the number of
@@ -636,6 +669,10 @@ func runGC() (freeBytes uintptr) {
 	if gcVerify {
 		verifyMarked()
 	}
+
+	// Queue finalizers of unreachable objects and resurrect those objects (and
+	// everything they reference) for this cycle. World is stopped, gcLock held.
+	scanFinalizers()
 
 	// Per-thread allocators: fold statistics and reserve current holes.
 	sinceBytes, sinceObjects = 0, 0
@@ -892,6 +929,3 @@ func mallocs() uint64 {
 	ReadMemStats(&m)
 	return m.Mallocs
 }
-
-// SetFinalizer is not supported by the immix collector yet; finalizers never run.
-func SetFinalizer(obj interface{}, finalizer interface{}) {}

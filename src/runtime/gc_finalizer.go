@@ -1,9 +1,11 @@
-//go:build gc.conservative || gc.precise
+//go:build gc.conservative || gc.precise || gc.immix
 
 package runtime
 
 // This file implements a minimal runtime.SetFinalizer for the block-based
-// garbage collector. It supports the common, contract-correct case only:
+// garbage collector and the Immix collector. The few operations that depend on
+// the heap layout (finalizerBit*, finalizerObjectMarked, finalizerObjectFreed,
+// finalizerFinishMark) live in gc_finalizer_blocks.go and gc_finalizer_immix.go. It supports the common, contract-correct case only:
 //
 //   - SetFinalizer(ptr, func(ptrType)) registers a finalizer that runs once,
 //     after the object becomes unreachable.
@@ -50,58 +52,6 @@ var (
 	// no-op there, and the linker drops the flag).
 	finalizerRunnerStarted bool
 )
-
-// finalizerBits records finalizer registrations by heap block for fast lookup.
-// Hold gcLock for every access because heap growth can replace the slice.
-var finalizerBits []byte
-
-// finalizerBitsShortfall returns the required bitmap size or zero.
-// Call it with gcLock held and release the lock before allocation.
-func finalizerBitsShortfall() uintptr {
-	need := (uintptr(endBlock) + 7) / 8
-	if uintptr(len(finalizerBits)) >= need {
-		return 0
-	}
-	return need
-}
-
-// adoptFinalizerBits installs a wider bitmap while gcLock is held.
-// It accepts a stale size because the heap can grow during allocation.
-func adoptFinalizerBits(buf []byte) {
-	if len(buf) <= len(finalizerBits) {
-		return
-	}
-	copy(buf, finalizerBits)
-	finalizerBits = buf
-}
-
-func finalizerBitIndex(addr uintptr) uintptr { return uintptr(blockFromAddr(addr)) }
-
-func finalizerBitGet(addr uintptr) bool {
-	i := finalizerBitIndex(addr)
-	if i/8 >= uintptr(len(finalizerBits)) {
-		// Return true when the bitmap does not cover the address.
-		// A false result could register a second finalizer for the object.
-		return true
-	}
-	return finalizerBits[i/8]&(1<<(i%8)) != 0
-}
-
-func finalizerBitSet(addr uintptr) {
-	i := finalizerBitIndex(addr)
-	if i/8 >= uintptr(len(finalizerBits)) {
-		return
-	}
-	finalizerBits[i/8] |= 1 << (i % 8)
-}
-
-func finalizerBitClear(addr uintptr) {
-	i := finalizerBitIndex(addr)
-	if i/8 >= uintptr(len(finalizerBits)) {
-		return
-	}
-	finalizerBits[i/8] &^= 1 << (i % 8)
-}
 
 // The object address is stored bitwise-NOT so it never looks like a live heap
 // pointer to the conservative scanner. Otherwise the entry would pin every
@@ -255,7 +205,7 @@ func scanFinalizers() {
 			prev = &n.next
 			continue
 		}
-		if blockFromAddr(addr).findHead().state() == blockStateMark {
+		if finalizerObjectMarked(addr) {
 			// Still reachable; keep the finalizer for a later cycle.
 			prev = &n.next
 			continue
@@ -291,14 +241,14 @@ func scanFinalizers() {
 	if resurrected {
 		// Re-scan so objects reachable only from resurrected objects also
 		// survive this sweep.
-		finishMark()
+		finalizerFinishMark()
 		if gcAsserts {
 			// Verify that every pending object survived resurrection.
 			// Otherwise callFinalizer can use memory that sweep freed.
 			for n := finalizerPending; n != nil; n = n.next {
 				// Inside the collection, so the resurrected object is expected
 				// to carry the mark state rather than plain head.
-				if blockFromAddr(decodeFinalizerPtr(n.obj)).findHead().state() != blockStateMark {
+				if !finalizerObjectMarked(decodeFinalizerPtr(n.obj)) {
 					runtimeFatal("gc: pending finalizer object was not resurrected")
 				}
 			}
@@ -354,7 +304,7 @@ func dequeueFinalizer() (*finalizerEntry, unsafe.Pointer) {
 			}
 			// A pending object must remain allocated until its finalizer runs.
 			// Check the block state because this runs after marks become heads.
-			if blockFromAddr(addr).state() == blockStateFree {
+			if finalizerObjectFreed(addr) {
 				runtimeFatal("gc: dequeued finalizer for a freed object")
 			}
 		}
