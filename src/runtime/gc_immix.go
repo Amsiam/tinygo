@@ -1,0 +1,800 @@
+//go:build gc.immix
+
+package runtime
+
+// Immix mark-region garbage collector (-gc=immix).
+//
+// Reference: Blackburn & McKinley, "Immix: A Mark-Region Garbage Collector with
+// Space Efficiency, Fast Collection, and Mutator Performance", PLDI 2008.
+//
+// Heap organisation (paper section 3.1):
+//   - The heap is divided into 32 KB blocks, each made of 128 lines of 256 B.
+//   - Small and medium objects (<= 8 KB) live inside one block and may span
+//     lines. Large objects (> 8 KB) take whole contiguous blocks (our large
+//     object space; it shares the block pool, deviation from the paper's
+//     separate LOS to keep the metadata simple).
+//   - Allocation is bump-pointer allocation into "holes" (runs of free lines)
+//     of recyclable blocks, then into completely free blocks (section 3.2).
+//     Medium objects that do not fit the current hole go to an overflow block
+//     taken from the free blocks (section 3.2, "overflow allocation").
+//   - Collection is stop-the-world mark-region (section 3.3): mark objects,
+//     then derive line and block liveness. There is no evacuation here. Every
+//     object is effectively pinned, which is what we need for conservative
+//     stack roots anyway.
+//
+// Metadata is kept on the side, because TinyGo objects have no header. All
+// side tables are mmap'ed once for the maximum heap size (virtual memory only
+// costs RAM when touched), so growing the heap never moves them:
+//   - start/end/mark/noscan/pin bitmaps, one bit per 16 byte granule.
+//     start: first granule of an object; end: last granule of an object.
+//     A conservative pointer is resolved to its object by searching backwards
+//     for a start bit and forwards for an end bit.
+//   - lineMarks: one byte per line, set when a live object touches the line.
+//   - blockState: one byte per block.
+//
+// Deviations from the paper, all deliberate for this milestone:
+//   - Allocation uses one global bump allocator under gcLock rather than one
+//     per thread. The allocator state is a handful of globals so it can be
+//     made thread-local later.
+//   - Objects are scanned conservatively. Only objects allocated with the
+//     NoPtrs layout are skipped (noscan bit).
+//   - Finalizers (runtime.SetFinalizer) are not supported (no-op).
+//   - Linux/amd64 (64-bit) and a stop-the-world scheduler (threads/none) only.
+
+import (
+	"internal/gclayout"
+	"internal/task"
+	"math/bits"
+	"unsafe"
+)
+
+const needsStaticHeap = true
+
+const (
+	granuleShift = 4 // 16 byte allocation granule
+	granuleSize  = 1 << granuleShift
+	lineShift    = 8 // 256 byte lines
+	lineSize     = 1 << lineShift
+	blockShift   = 15 // 32 KB blocks
+	blockSize    = 1 << blockShift
+
+	linesPerBlock    = blockSize / lineSize
+	granulesPerBlock = blockSize / granuleSize
+	maxSmallSize     = 8192 // larger objects go to the large object space
+
+	markStackEntries = 4 << 20 // see markOverflow for what happens when it is full
+)
+
+// Block states.
+const (
+	blockFree      uint8 = iota // no objects
+	blockRecycle                // some lines are free (after a collection)
+	blockFull                   // no free lines
+	blockInUse                  // currently being allocated into
+	blockLargeHead              // first block of a large object
+	blockLargeTail              // other blocks of a large object
+)
+
+var (
+	heapBase   uintptr // heapStart rounded up to a block boundary
+	heapBlocks uintptr // number of blocks in the currently usable heap
+	maxBlocks  uintptr // number of blocks the reserved address range can hold
+
+	// Side metadata.
+	startBits, endBits, markBits, noscanBits, pinBits unsafe.Pointer
+	lineMarks                                         unsafe.Pointer
+	blockStates                                       unsafe.Pointer
+
+	// Mark stack (object start granules). If it fills up, marking continues but
+	// children are not pushed: markOverflow makes the collector rescan all
+	// marked objects until nothing is left unmarked (like the overflow
+	// handling in classic mark-sweep collectors).
+	markStack    unsafe.Pointer
+	markTop      uintptr
+	markOverflow bool
+
+	// Allocator state. Protected by gcLock.
+	curPtr, curLimit uintptr // current hole
+	curBlock         uintptr
+	curActive        bool
+	curLine          uintptr // next line to look at in curBlock
+	ovfPtr, ovfLimit uintptr // overflow block for medium objects
+	recycleCursor    uintptr
+	freeCursor       uintptr
+
+	// Statistics.
+	gcTotalAlloc  uint64
+	gcMallocs     uint64
+	gcNumGC       uint32
+	liveBytes     uint64 // live after the last collection
+	liveObjects   uint64
+	sinceBytes    uint64 // allocated since the last collection
+	sinceObjects  uint64
+	stressCounter uint64
+
+	gcLock task.PMutex
+)
+
+// ---------------------------------------------------------------------------
+// Bitmap helpers. Index i is a granule number relative to heapBase.
+
+func bmWord(bm unsafe.Pointer, i uintptr) *uint64 {
+	return (*uint64)(unsafe.Add(bm, (i>>6)*8))
+}
+
+func bmGet(bm unsafe.Pointer, i uintptr) bool {
+	return *bmWord(bm, i)>>(i&63)&1 != 0
+}
+
+func bmSet(bm unsafe.Pointer, i uintptr) {
+	*bmWord(bm, i) |= 1 << (i & 63)
+}
+
+func bmClear(bm unsafe.Pointer, i uintptr) {
+	*bmWord(bm, i) &^= 1 << (i & 63)
+}
+
+// bmNext returns the lowest set bit in [i, hi].
+func bmNext(bm unsafe.Pointer, i, hi uintptr) (uintptr, bool) {
+	for i <= hi {
+		w := *bmWord(bm, i) >> (i & 63)
+		if w != 0 {
+			r := i + uintptr(bits.TrailingZeros64(w))
+			return r, r <= hi
+		}
+		i = (i | 63) + 1
+	}
+	return 0, false
+}
+
+// bmPrev returns the highest set bit in [lo, i].
+func bmPrev(bm unsafe.Pointer, i, lo uintptr) (uintptr, bool) {
+	for {
+		w := *bmWord(bm, i) << (63 - i&63)
+		if w != 0 {
+			r := i - uintptr(bits.LeadingZeros64(w))
+			return r, r >= lo
+		}
+		first := i &^ 63
+		if first <= lo {
+			return 0, false
+		}
+		i = first - 1
+	}
+}
+
+func blockAddr(b uintptr) uintptr { return heapBase + b<<blockShift }
+
+func blockStateOf(b uintptr) uint8 { return *(*uint8)(unsafe.Add(blockStates, b)) }
+
+func setBlockState(b uintptr, s uint8) { *(*uint8)(unsafe.Add(blockStates, b)) = s }
+
+func lineMark(b, line uintptr) uint8 {
+	return *(*uint8)(unsafe.Add(lineMarks, b*linesPerBlock+line))
+}
+
+func isOnHeap(ptr uintptr) bool {
+	return ptr >= heapBase && ptr < heapBase+heapBlocks<<blockShift
+}
+
+func reserve(size uintptr) unsafe.Pointer {
+	p := mmap(nil, size, flag_PROT_READ|flag_PROT_WRITE, flag_MAP_PRIVATE|flag_MAP_ANONYMOUS, -1, 0)
+	if p == unsafe.Pointer(^uintptr(0)) {
+		runtimeFatal("gc: cannot allocate side metadata")
+	}
+	return p
+}
+
+// ---------------------------------------------------------------------------
+// Initialisation and heap growth.
+
+func initHeap() {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		runtimeFatal("gc: immix needs a 64-bit target")
+	}
+	heapBase = (heapStart + blockSize - 1) &^ (blockSize - 1)
+	maxBlocks = (heapStart + heapMaxSize - heapBase) >> blockShift
+	heapBlocks = (heapEnd - heapBase) >> blockShift
+
+	granules := maxBlocks * granulesPerBlock
+	bitmapBytes := (granules + 63) / 64 * 8
+	startBits = reserve(bitmapBytes)
+	endBits = reserve(bitmapBytes)
+	markBits = reserve(bitmapBytes)
+	noscanBits = reserve(bitmapBytes)
+	pinBits = reserve(bitmapBytes)
+	lineMarks = reserve(maxBlocks * linesPerBlock)
+	blockStates = reserve(maxBlocks)
+	markStack = reserve(markStackEntries * 8)
+}
+
+// setHeapEnd is called to grow the heap. New blocks are zero in blockStates,
+// which means free, so nothing else has to be done.
+func setHeapEnd(newHeapEnd uintptr) {
+	heapEnd = newHeapEnd
+	heapBlocks = (heapEnd - heapBase) >> blockShift
+	if heapBlocks > maxBlocks {
+		heapBlocks = maxBlocks
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Allocation.
+
+// nextBlockWith returns the next block with the given state at or after
+// *cursor, and advances the cursor past it.
+func nextBlockWith(state uint8, cursor *uintptr) (uintptr, bool) {
+	for b := *cursor; b < heapBlocks; b++ {
+		if blockStateOf(b) == state {
+			*cursor = b + 1
+			return b, true
+		}
+	}
+	*cursor = heapBlocks
+	return 0, false
+}
+
+// nextHole makes the bump allocator point at the next run of free lines.
+// It reports false when there is no recyclable or free block left.
+func nextHole() bool {
+	for {
+		if curActive {
+			l := curLine
+			for l < linesPerBlock && lineMark(curBlock, l) != 0 {
+				l++
+			}
+			if l < linesPerBlock {
+				start := l
+				for l < linesPerBlock && lineMark(curBlock, l) == 0 {
+					l++
+				}
+				curLine = l
+				curPtr = blockAddr(curBlock) + start<<lineShift
+				curLimit = blockAddr(curBlock) + l<<lineShift
+				return true
+			}
+			curActive = false // block exhausted; stays blockInUse until the next GC
+		}
+		b, ok := nextBlockWith(blockRecycle, &recycleCursor)
+		if !ok {
+			b, ok = nextBlockWith(blockFree, &freeCursor)
+			if !ok {
+				return false
+			}
+		}
+		setBlockState(b, blockInUse)
+		curBlock = b
+		curLine = 0
+		curActive = true
+	}
+}
+
+// allocSmall allocates size bytes (a multiple of the granule size, at most
+// maxSmallSize). It returns 0 if the heap has no room.
+func allocSmall(size uintptr) uintptr {
+	if curPtr+size <= curLimit {
+		p := curPtr
+		curPtr += size
+		return p
+	}
+	if size > lineSize {
+		// Medium object that doesn't fit the hole: overflow allocation.
+		if ovfPtr+size > ovfLimit {
+			b, ok := nextBlockWith(blockFree, &freeCursor)
+			if !ok {
+				return 0
+			}
+			setBlockState(b, blockInUse)
+			ovfPtr = blockAddr(b)
+			ovfLimit = ovfPtr + blockSize
+		}
+		p := ovfPtr
+		ovfPtr += size
+		return p
+	}
+	for nextHole() {
+		if curPtr+size <= curLimit {
+			p := curPtr
+			curPtr += size
+			return p
+		}
+	}
+	return 0
+}
+
+// allocLarge finds n contiguous free blocks. It returns 0 if there are none.
+func allocLarge(size uintptr) uintptr {
+	n := (size + blockSize - 1) >> blockShift
+	run := uintptr(0)
+	for b := uintptr(0); b < heapBlocks; b++ {
+		if blockStateOf(b) != blockFree {
+			run = 0
+			continue
+		}
+		run++
+		if run == n {
+			first := b + 1 - n
+			setBlockState(first, blockLargeHead)
+			for i := first + 1; i <= b; i++ {
+				setBlockState(i, blockLargeTail)
+			}
+			return blockAddr(first)
+		}
+	}
+	return 0
+}
+
+// alloc returns size zeroed bytes. layout is only used to detect pointer-free
+// objects. It may run a garbage collection or grow the heap.
+//
+//go:noinline
+func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
+	if size == 0 {
+		return alloc_zero(size, layout)
+	}
+	rounded := (size + granuleSize - 1) &^ (granuleSize - 1)
+	if rounded < size {
+		runtimeFatal("out of memory")
+	}
+
+	gcLock.Lock()
+	gcTotalAlloc += uint64(size)
+	gcMallocs++
+	sinceBytes += uint64(rounded)
+	sinceObjects++
+
+	if gcStressInterval != 0 {
+		stressCounter++
+		if stressCounter >= gcStressInterval {
+			stressCounter = 0
+			runGC()
+		}
+	}
+
+	var addr uintptr
+	ranGC := false
+	for {
+		if rounded <= maxSmallSize {
+			addr = allocSmall(rounded)
+		} else {
+			addr = allocLarge(rounded)
+		}
+		if addr != 0 {
+			break
+		}
+		if !ranGC {
+			freeBytes := runGC()
+			ranGC = true
+			// Keep at least 33% headroom, like the block collector.
+			if freeBytes < (heapBlocks<<blockShift)/3 {
+				growHeap()
+			}
+			continue
+		}
+		if growHeap() {
+			continue
+		}
+		if gcStats {
+			println("gc: out of memory, need", uint(rounded))
+		}
+		runtimeFatal("out of memory")
+	}
+
+	g := (addr - heapBase) >> granuleShift
+	bmSet(startBits, g)
+	bmSet(endBits, g+rounded>>granuleShift-1)
+	if layout == gclayout.NoPtrs.AsPtr() {
+		bmSet(noscanBits, g)
+	}
+	gcLock.Unlock()
+
+	memzero(unsafe.Pointer(addr), rounded)
+	return unsafe.Pointer(addr)
+}
+
+// allocManual allocates pointer-free memory that stays alive until free.
+func allocManual(size uintptr) unsafe.Pointer {
+	if size == 0 {
+		return alloc_zero(size, gclayout.NoPtrs.AsPtr())
+	}
+	ptr := alloc(size, gclayout.NoPtrs.AsPtr())
+	gcLock.Lock()
+	bmSet(pinBits, (uintptr(ptr)-heapBase)>>granuleShift)
+	gcLock.Unlock()
+	return ptr
+}
+
+// free releases a manual allocation. The memory is reclaimed by the next
+// collection, not immediately.
+func free(ptr unsafe.Pointer) {
+	if ptr == nil {
+		return
+	}
+	gcLock.Lock()
+	addr := uintptr(ptr)
+	if !isOnHeap(addr) || addr&(granuleSize-1) != 0 || !bmGet(pinBits, (addr-heapBase)>>granuleShift) {
+		gcLock.Unlock()
+		runtimeFatal("free: invalid pointer")
+	}
+	bmClear(pinBits, (addr-heapBase)>>granuleShift)
+	gcLock.Unlock()
+}
+
+func freeTaskStack(addr uintptr) {
+	// Task stacks are only used by schedulers immix does not support.
+}
+
+// ---------------------------------------------------------------------------
+// Marking.
+
+// findObject resolves a (possibly interior) pointer to the start granule of the
+// heap object containing it.
+func findObject(root uintptr) (uintptr, bool) {
+	if !isOnHeap(root) {
+		return 0, false
+	}
+	b := (root - heapBase) >> blockShift
+	g := (root - heapBase) >> granuleShift
+	var s uintptr
+	switch blockStateOf(b) {
+	case blockFree:
+		return 0, false
+	case blockLargeTail:
+		for blockStateOf(b) == blockLargeTail {
+			b--
+		}
+		s = b * granulesPerBlock
+		if !bmGet(startBits, s) {
+			return 0, false
+		}
+	case blockLargeHead:
+		s = b * granulesPerBlock
+		if !bmGet(startBits, s) {
+			return 0, false
+		}
+	default:
+		var ok bool
+		s, ok = bmPrev(startBits, g, b*granulesPerBlock)
+		if !ok {
+			return 0, false
+		}
+	}
+	e, ok := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+	if !ok || g > e {
+		return 0, false
+	}
+	return s, true
+}
+
+// markRoot marks the object root points into, if any.
+func markRoot(addr, root uintptr) {
+	s, ok := findObject(root)
+	if !ok || bmGet(markBits, s) {
+		return
+	}
+	bmSet(markBits, s)
+	if bmGet(noscanBits, s) {
+		return
+	}
+	if markTop == markStackEntries {
+		markOverflow = true
+		return
+	}
+	*(*uintptr)(unsafe.Add(markStack, markTop*8)) = s
+	markTop++
+}
+
+// markRoots scans [start, end) conservatively. start must be word aligned.
+func markRoots(start, end uintptr) {
+	if gcAsserts && (start >= end || start%unsafe.Alignof(start) != 0) {
+		runtimeFatal("gc: unexpected range to mark")
+	}
+	scanConservative(start, end-start)
+}
+
+func scanConservative(addr, length uintptr) {
+	for length >= unsafe.Sizeof(addr) {
+		markRoot(addr, *(*uintptr)(unsafe.Pointer(addr)))
+		addr += unsafe.Sizeof(addr)
+		length -= unsafe.Sizeof(addr)
+	}
+}
+
+// scanObject marks everything the object starting at granule s points to.
+func scanObject(s uintptr) {
+	if gcInjectBug && s%97 == 0 {
+		return // deliberately lose the children of some objects (see gcverify)
+	}
+	e, ok := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+	if !ok {
+		runtimeFatal("gc: object without end bit")
+	}
+	scanConservative(heapBase+s<<granuleShift, (e-s+1)<<granuleShift)
+}
+
+func drainMarkStack() {
+	for {
+		for markTop != 0 {
+			markTop--
+			scanObject(*(*uintptr)(unsafe.Add(markStack, markTop*8)))
+		}
+		if !markOverflow {
+			return
+		}
+		// The stack overflowed: rescan every marked object. Children that are
+		// still unmarked get marked (and pushed) by scanObject.
+		markOverflow = false
+		for b := uintptr(0); b < heapBlocks; b++ {
+			st := blockStateOf(b)
+			if st == blockFree || st == blockLargeTail {
+				continue
+			}
+			g := b * granulesPerBlock
+			hi := g + granulesPerBlock - 1
+			if st == blockLargeHead {
+				hi = g
+			}
+			for {
+				s, ok := bmNext(startBits, g, hi)
+				if !ok {
+					break
+				}
+				if bmGet(markBits, s) && !bmGet(noscanBits, s) {
+					scanObject(s)
+				}
+				g = s + 1
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Collection.
+
+// GC performs a garbage collection cycle.
+func GC() {
+	gcLock.Lock()
+	runGC()
+	gcLock.Unlock()
+}
+
+// runGC does a stop-the-world mark-region collection and returns the number of
+// free bytes afterwards. gcLock must be held.
+func runGC() (freeBytes uintptr) {
+	// All allocation regions are abandoned; the sweep recomputes which lines
+	// of those blocks are really in use.
+	curPtr, curLimit, curActive = 0, 0, false
+	ovfPtr, ovfLimit = 0, 0
+	memzero(lineMarks, heapBlocks*linesPerBlock)
+
+	gcMarkReachable() // stops the world, marks stacks and globals
+	drainMarkStack()
+	if gcVerify {
+		verifyMarked()
+	}
+	gcResumeWorld()
+
+	freeBytes = sweep()
+	recycleCursor, freeCursor = 0, 0
+	gcNumGC++
+	sinceBytes, sinceObjects = 0, 0
+
+	if gcVerify {
+		verifyHeap()
+	}
+	if gcStats {
+		print("gc: n=", gcNumGC, " live=", uint(liveBytes), " objects=", uint(liveObjects),
+			" free=", uint(freeBytes), " heap=", uint(heapBlocks<<blockShift), "\n")
+	}
+	return freeBytes
+}
+
+// sweep reclaims unmarked objects and recomputes block states from the marks.
+func sweep() (freeBytes uintptr) {
+	liveBytes, liveObjects = 0, 0
+	lastGranule := heapBlocks*granulesPerBlock - 1
+	for b := uintptr(0); b < heapBlocks; b++ {
+		switch blockStateOf(b) {
+		case blockFree:
+			freeBytes += blockSize
+		case blockLargeTail:
+			// handled together with its head
+		case blockLargeHead:
+			s := b * granulesPerBlock
+			e, _ := bmNext(endBits, s, lastGranule)
+			n := uintptr(1)
+			for b+n < heapBlocks && blockStateOf(b+n) == blockLargeTail {
+				n++
+			}
+			if bmGet(markBits, s) || bmGet(pinBits, s) {
+				bmClear(markBits, s)
+				liveBytes += uint64(e-s+1) << granuleShift
+				liveObjects++
+			} else {
+				bmClear(startBits, s)
+				bmClear(endBits, e)
+				bmClear(noscanBits, s)
+				for i := uintptr(0); i < n; i++ {
+					setBlockState(b+i, blockFree)
+				}
+				freeBytes += n << blockShift
+			}
+		default:
+			freeBytes += sweepBlock(b)
+		}
+	}
+	return freeBytes
+}
+
+// sweepBlock handles a block of small and medium objects. It returns the
+// number of free bytes in the block.
+func sweepBlock(b uintptr) uintptr {
+	lo := b * granulesPerBlock
+	hi := lo + granulesPerBlock - 1
+	g := lo
+	for g <= hi {
+		s, ok := bmNext(startBits, g, hi)
+		if !ok {
+			break
+		}
+		e, ok := bmNext(endBits, s, hi)
+		if !ok {
+			runtimeFatal("gc: object without end bit")
+		}
+		if bmGet(markBits, s) || bmGet(pinBits, s) {
+			bmClear(markBits, s)
+			liveBytes += uint64(e-s+1) << granuleShift
+			liveObjects++
+			first := (s - lo) >> (lineShift - granuleShift)
+			last := (e - lo) >> (lineShift - granuleShift)
+			for l := first; l <= last; l++ {
+				*(*uint8)(unsafe.Add(lineMarks, b*linesPerBlock+l)) = 1
+			}
+		} else {
+			bmClear(startBits, s)
+			bmClear(endBits, e)
+			bmClear(noscanBits, s)
+		}
+		g = e + 1
+	}
+
+	used := uintptr(0)
+	for l := uintptr(0); l < linesPerBlock; l++ {
+		if lineMark(b, l) != 0 {
+			used++
+		}
+	}
+	switch used {
+	case 0:
+		setBlockState(b, blockFree)
+	case linesPerBlock:
+		setBlockState(b, blockFull)
+	default:
+		setBlockState(b, blockRecycle)
+	}
+	return (linesPerBlock - used) << lineShift
+}
+
+// ---------------------------------------------------------------------------
+// Heap verifier (build with -tags=gcverify). It fails loudly on any violation.
+
+// verifyMarked runs after marking: every pointer found in a marked, scannable
+// object must refer to a marked (or pinned) object. This catches lost marks.
+func verifyMarked() {
+	for b := uintptr(0); b < heapBlocks; b++ {
+		st := blockStateOf(b)
+		if st == blockFree || st == blockLargeTail {
+			continue
+		}
+		g := b * granulesPerBlock
+		hi := g + granulesPerBlock - 1
+		if st == blockLargeHead {
+			hi = g
+		}
+		for {
+			s, ok := bmNext(startBits, g, hi)
+			if !ok {
+				break
+			}
+			g = s + 1
+			if !bmGet(markBits, s) || bmGet(noscanBits, s) {
+				continue
+			}
+			e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+			for a := heapBase + s<<granuleShift; a < heapBase+(e+1)<<granuleShift; a += unsafe.Sizeof(a) {
+				t, ok := findObject(*(*uintptr)(unsafe.Pointer(a)))
+				if ok && !bmGet(markBits, t) && !bmGet(pinBits, t) {
+					println("gc verify: marked object at", heapBase+s<<granuleShift, "points to unmarked object at", heapBase+t<<granuleShift, "via slot", a)
+					runtimeFatal("gc verify: lost mark")
+				}
+			}
+		}
+	}
+}
+
+// verifyHeap runs after the sweep and checks the side metadata invariants.
+func verifyHeap() {
+	lastGranule := heapBlocks*granulesPerBlock - 1
+	for b := uintptr(0); b < heapBlocks; b++ {
+		st := blockStateOf(b)
+		lo := b * granulesPerBlock
+		hi := lo + granulesPerBlock - 1
+		if st == blockInUse {
+			runtimeFatal("gc verify: block still in use after sweep")
+		}
+		if st == blockFree || st == blockLargeTail {
+			if _, found := bmNext(startBits, lo, hi); found {
+				runtimeFatal("gc verify: object start in a free or tail block")
+			}
+			continue
+		}
+		if st == blockLargeHead {
+			if !bmGet(startBits, lo) {
+				runtimeFatal("gc verify: large block without object")
+			}
+			continue
+		}
+		g := lo
+		for {
+			s, ok := bmNext(startBits, g, hi)
+			if !ok {
+				break
+			}
+			e, ok := bmNext(endBits, s, hi)
+			if !ok {
+				runtimeFatal("gc verify: object without end bit")
+			}
+			if bmGet(markBits, s) {
+				runtimeFatal("gc verify: mark bit left set after sweep")
+			}
+			for l := (s - lo) >> (lineShift - granuleShift); l <= (e-lo)>>(lineShift-granuleShift); l++ {
+				if lineMark(b, l) == 0 {
+					runtimeFatal("gc verify: live object in a free line")
+				}
+			}
+			g = e + 1
+			if g > hi {
+				break
+			}
+		}
+	}
+	_ = lastGranule
+}
+
+// ---------------------------------------------------------------------------
+// Statistics.
+
+// ReadMemStats populates m with memory statistics.
+func ReadMemStats(m *MemStats) {
+	gcLock.Lock()
+	heapBytes := uint64(heapBlocks << blockShift)
+	m.Sys = uint64(heapEnd - heapStart)
+	m.HeapSys = heapBytes
+	m.GCSys = m.Sys - heapBytes
+	m.HeapReleased = 0
+	inUse := liveBytes + sinceBytes
+	m.HeapInuse = inUse
+	m.HeapAlloc = inUse
+	m.Alloc = inUse
+	if inUse < heapBytes {
+		m.HeapIdle = heapBytes - inUse
+	} else {
+		m.HeapIdle = 0
+	}
+	m.HeapObjects = liveObjects + sinceObjects
+	m.Mallocs = gcMallocs
+	m.Frees = gcMallocs - m.HeapObjects
+	m.TotalAlloc = gcTotalAlloc
+	m.NumGC = gcNumGC
+	gcLock.Unlock()
+}
+
+func mallocs() uint64 {
+	gcLock.Lock()
+	n := gcMallocs
+	gcLock.Unlock()
+	return n
+}
+
+// SetFinalizer is not supported by the immix collector yet; finalizers never run.
+func SetFinalizer(obj interface{}, finalizer interface{}) {}
