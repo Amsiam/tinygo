@@ -173,6 +173,14 @@ func (c *Config) GC() string {
 	return "conservative"
 }
 
+// NeedsWriteBarrier returns true if the compiler should call runtime.gcWriteBarrier
+// before every store of a heap pointer. Only the Immix collector implements the
+// barrier and it is opt-in with -tags=gcbarrier, so that the barrier can be
+// measured on and off with the same collector.
+func (c *Config) NeedsWriteBarrier() bool {
+	return c.GC() == "immix" && slices.Contains(c.Options.Tags, "gcbarrier")
+}
+
 // NeedsStackObjects returns true if the compiler should insert stack objects
 // that can be traced by the garbage collector.
 func (c *Config) NeedsStackObjects() bool {

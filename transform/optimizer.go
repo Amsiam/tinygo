@@ -71,12 +71,16 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 	}
 
 	// Make sure these functions are kept in tact during TinyGo transformation passes.
-	for _, name := range functionsUsedInTransforms {
+	usedFunctions := functionsUsedInTransforms
+	if config.NeedsWriteBarrier() {
+		usedFunctions = append(append([]string(nil), usedFunctions...), writeBarrierFunctions...)
+	}
+	for _, name := range usedFunctions {
 		if mod.NamedFunction(name).IsNil() {
 			panic(fmt.Errorf("missing core function %q", name))
 		}
 	}
-	exported := exportFunctions(mod, functionsUsedInTransforms)
+	exported := exportFunctions(mod, usedFunctions)
 
 	if errs := CheckNoRuntime(mod); len(errs) != 0 {
 		return errs
@@ -172,6 +176,14 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 
 	if speedLevel > 0 && config.PanicUnwind() == "asyncify" {
 		AddUnwindAssumptions(mod)
+	}
+
+	if config.NeedsWriteBarrier() {
+		// Insert the barrier calls here, before the final LLVM pipeline: it
+		// inlines runtime.gcWriteBarrier's fast path at every call.
+		if _, err := AddWriteBarriers(mod); err != nil {
+			return []error{err}
+		}
 	}
 
 	if config.VerifyIR() {

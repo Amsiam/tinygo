@@ -60,6 +60,7 @@ type Config struct {
 	DefaultStackSize   uint64
 	MaxStackAlloc      uint64
 	NeedsStackObjects  bool
+	NeedsWriteBarrier  bool // declare runtime.gcWriteBarrier so the transform pass can call it
 	Debug              bool // Whether to emit debug information in the LLVM module.
 	Nobounds           bool // Whether to skip bounds checks
 	PanicStrategy      string
@@ -373,6 +374,16 @@ func CompilePackage(moduleName string, pkg *loader.Package, ssaPkg *ssa.Package,
 	if c.NeedsStackObjects {
 		// Predeclare trackPointer, which is used everywhere we use runtime.alloc.
 		c.getFunction(c.program.ImportedPackage("runtime").Members["trackPointer"].(*ssa.Function))
+	}
+	if c.NeedsWriteBarrier {
+		// Predeclare the write barrier functions, which the transform pass
+		// calls but which no Go code refers to.
+		// Nothing in the IR refers to them yet, so list them in llvm.used to
+		// keep them alive until the transform pass has inserted the calls.
+		for _, name := range []string{"gcWriteBarrier", "gcWriteBarrierSlow"} {
+			_, llvmFn := c.getFunction(c.program.ImportedPackage("runtime").Members[name].(*ssa.Function))
+			llvmutil.AppendToGlobal(c.mod, "llvm.used", llvmFn)
+		}
 	}
 
 	// Compile all functions, methods, and global variables in this package.

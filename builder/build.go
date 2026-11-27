@@ -249,6 +249,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (*BuildR
 		DefaultStackSize:   config.StackSize(),
 		MaxStackAlloc:      config.MaxStackAlloc(),
 		NeedsStackObjects:  config.NeedsStackObjects(),
+		NeedsWriteBarrier:  config.NeedsWriteBarrier(),
 		Debug:              config.Debug() && !config.Options.SkipDWARF, // emit DWARF unless -no-debug or -internal-nodwarf is passed
 		Nobounds:           config.Options.Nobounds,
 		PanicStrategy:      config.PanicStrategy(),

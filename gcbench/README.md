@@ -72,3 +72,23 @@ collections as the stock collectors.
 Note: absolute times differ between measurement sessions (the same Go binaries
 ran about 15% faster in the second session than in the first), so only compare
 numbers inside one dataset.
+
+## Write barrier overhead (M3)
+
+`tinygo-immix-barrier` is Immix built with `-tags=gcbarrier`: the compiler
+inserts a barrier before every pointer store and the collector marks the fields
+of surviving objects "unlogged", so the slow path runs. Nothing consumes the log
+yet, so this measures the barrier's own cost. Results (10 runs, same session):
+`results/barrier-summary.md`, `results/barrier-raw.csv`.
+
+| Program | barrier off (ms) | barrier on (ms) | overhead |
+|---|---|---|---|
+| bintrees | 1121.7 | 1232.8 | +9.9% |
+| mapcache | 997.7 | 1053.5 | +5.6% |
+| jsonloop | 934.1 | 1024.2 | +9.6% |
+| prodcons | 1197.9 | 1324.3 | +10.6% |
+
+Peak RSS grows by under 0.7 MiB. The p99 observed pause grows 7 to 44% (the
+collector has extra work: it sets the unlogged bits of every surviving object).
+Only the compiler-inserted barrier is measured; the bulk barriers for the
+runtime's own copies are not implemented yet, so this is a lower bound.

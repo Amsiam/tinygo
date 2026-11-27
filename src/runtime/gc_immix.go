@@ -217,6 +217,9 @@ func initHeap() {
 	lineMarks = reserve(maxBlocks * linesPerBlock)
 	blockStates = reserve(maxBlocks)
 	markQueue = reserve(markStackEntries * 8)
+	if gcBarrier {
+		initBarrier()
+	}
 }
 
 // setHeapEnd is called to grow the heap. New blocks are zero in blockStates,
@@ -226,6 +229,9 @@ func setHeapEnd(newHeapEnd uintptr) {
 	heapBlocks = (heapEnd - heapBase) >> blockShift
 	if heapBlocks > maxBlocks {
 		heapBlocks = maxBlocks
+	}
+	if gcBarrier {
+		barrierHeapGrew()
 	}
 }
 
@@ -718,6 +724,9 @@ func runGC() (freeBytes uintptr) {
 		print("gc: n=", gcNumGC, " live=", uint(liveBytes), " objects=", uint(liveObjects),
 			" free=", uint(freeBytes), " heap=", uint(heapBlocks<<blockShift), "\n")
 	}
+	if gcBarrier {
+		barrierEpochEnd()
+	}
 	gcResumeWorld()
 	return freeBytes
 }
@@ -763,7 +772,13 @@ func sweep() (freeBytes uintptr) {
 				bmClear(markBits, s)
 				liveBytes += uint64(e-s+1) << granuleShift
 				liveObjects++
+				if gcBarrier {
+					barrierObjectLive(s, e)
+				}
 			} else {
+				if gcBarrier {
+					barrierObjectDead(s, e)
+				}
 				bmClear(startBits, s)
 				bmClear(endBits, e)
 				bmClear(noscanBits, s)
@@ -798,12 +813,18 @@ func sweepBlock(b uintptr) uintptr {
 			bmClear(markBits, s)
 			liveBytes += uint64(e-s+1) << granuleShift
 			liveObjects++
+			if gcBarrier {
+				barrierObjectLive(s, e)
+			}
 			first := (s - lo) >> (lineShift - granuleShift)
 			last := (e - lo) >> (lineShift - granuleShift)
 			for l := first; l <= last; l++ {
 				*(*uint8)(unsafe.Add(lineMarks, b*linesPerBlock+l)) = 1
 			}
 		} else {
+			if gcBarrier {
+				barrierObjectDead(s, e)
+			}
 			bmClear(startBits, s)
 			bmClear(endBits, e)
 			bmClear(noscanBits, s)

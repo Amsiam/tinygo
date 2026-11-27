@@ -4,7 +4,8 @@
   ./run.py --runs 10                    # everything
   ./run.py --runs 1 --benchmarks bintrees --configs tinygo-immix
 
-Configs: go (standard Go), tinygo-conservative, tinygo-precise, tinygo-immix.
+Configs: go (standard Go), tinygo-conservative, tinygo-precise, tinygo-immix,
+tinygo-immix-barrier (immix with the write barrier on; nothing consumes the log).
 Peak RSS comes from wait4's rusage, so it is measured identically for all
 configs. Everything else is printed by the benchmark itself (probe/probe.go).
 """
@@ -27,7 +28,11 @@ def build(cfg, bench, outdir):
     if cfg == "go":
         cmd = ["go", "build", "-o", out, f"./{bench}"]
     else:
-        cmd = [TINYGO, "build", "-gc=" + cfg.split("-", 1)[1], "-o", out, f"./{bench}"]
+        gc = cfg.split("-", 1)[1]
+        tags = []
+        if gc.endswith("-barrier"):  # immix with the write barrier compiled in
+            gc, tags = gc[: -len("-barrier")], ["-tags=gcbarrier"]
+        cmd = [TINYGO, "build", "-gc=" + gc] + tags + ["-o", out, f"./{bench}"]
     r = subprocess.run(cmd, cwd=HERE, env=env(), capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"build failed: {' '.join(cmd)}\n{r.stderr}")
