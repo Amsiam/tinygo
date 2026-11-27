@@ -20,4 +20,8 @@ type GCAlloc struct {
 	// at every collection.
 	Mallocs, RawBytes, Bytes uint64
 	Stress                   uint64
+
+	// Used only by the barrier coverage checker (-tags=gccheck): the range most
+	// recently passed through the write barrier by this thread.
+	PendingAddr, PendingSize uintptr
 }

@@ -7,6 +7,18 @@ target triple = "x86_64-unknown-linux-gnu"
 ; Function Attrs: alwaysinline
 declare void @runtime.gcWriteBarrier(ptr) #0
 
+; Function Attrs: alwaysinline
+declare void @runtime.gcBulkWriteBarrier(ptr, i64) #0
+
+; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: readwrite)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg) #1
+
+; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: readwrite)
+declare void @llvm.memmove.p0.p0.i64(ptr writeonly captures(none), ptr readonly captures(none), i64, i1 immarg) #1
+
+; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: write)
+declare void @llvm.memset.p0.i64(ptr writeonly captures(none), i8, i64, i1 immarg) #2
+
 define void @storeThroughArg(ptr %obj, ptr %value) {
   call void @runtime.gcWriteBarrier(ptr %obj)
   store ptr %value, ptr %obj, align 8
@@ -30,19 +42,13 @@ define void @storeInteger(ptr %obj, i64 %value) {
 }
 
 define void @storeStruct(ptr %obj, { ptr, i64, ptr } %value) {
-  call void @runtime.gcWriteBarrier(ptr %obj)
-  %wb.field = getelementptr inbounds i8, ptr %obj, i64 16
-  call void @runtime.gcWriteBarrier(ptr %wb.field)
+  call void @runtime.gcBulkWriteBarrier(ptr %obj, i64 24)
   store { ptr, i64, ptr } %value, ptr %obj, align 8
   ret void
 }
 
 define void @storeArray(ptr %obj, [3 x ptr] %value) {
-  call void @runtime.gcWriteBarrier(ptr %obj)
-  %wb.field = getelementptr inbounds i8, ptr %obj, i64 8
-  call void @runtime.gcWriteBarrier(ptr %wb.field)
-  %wb.field1 = getelementptr inbounds i8, ptr %obj, i64 16
-  call void @runtime.gcWriteBarrier(ptr %wb.field1)
+  call void @runtime.gcBulkWriteBarrier(ptr %obj, i64 24)
   store [3 x ptr] %value, ptr %obj, align 8
   ret void
 }
@@ -71,7 +77,7 @@ define i1 @atomicCompareSwap(ptr %obj, ptr %expected, ptr %value) {
 }
 
 ; Function Attrs: noinline
-define void @runtime.gcWriteBarrierSlow(ptr %obj) #1 {
+define void @runtime.gcWriteBarrierSlow(ptr %obj) #3 {
   store ptr null, ptr %obj, align 8
   ret void
 }
@@ -88,5 +94,28 @@ define void @"(*runtime.T).store"(ptr %obj, ptr %value) {
   ret void
 }
 
+define void @bulkWrites(ptr %dst, ptr %src, i64 %n) {
+  call void @runtime.gcBulkWriteBarrier(ptr %dst, i64 %n)
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)
+  call void @runtime.gcBulkWriteBarrier(ptr %dst, i64 %n)
+  call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)
+  call void @runtime.gcBulkWriteBarrier(ptr %dst, i64 %n)
+  call void @llvm.memset.p0.i64(ptr %dst, i8 0, i64 %n, i1 false)
+  ret void
+}
+
+define void @bulkWriteToStack(ptr %src, i64 %n) {
+  %buf = alloca [64 x i8], align 1
+  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %src, i64 %n, i1 false)
+  ret void
+}
+
+define void @runtime.alloc(ptr %mem, i64 %n) {
+  call void @llvm.memset.p0.i64(ptr %mem, i8 0, i64 %n, i1 false)
+  ret void
+}
+
 attributes #0 = { alwaysinline }
-attributes #1 = { noinline }
+attributes #1 = { nocallback nofree nounwind willreturn memory(argmem: readwrite) }
+attributes #2 = { nocallback nofree nounwind willreturn memory(argmem: write) }
+attributes #3 = { noinline }

@@ -400,8 +400,13 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 			a.Mallocs++
 			a.RawBytes += uint64(size)
 			a.Bytes += uint64(rounded)
-			registerObject(p, rounded, layout)
+			// Zero first, then register: a collection must never see a
+			// registered object that still holds the garbage of the memory's
+			// previous use. Until it is registered the object is invisible to
+			// the collector, which is safe because this thread's whole hole is
+			// reserved at every collection (see finishThread).
 			memzero(unsafe.Pointer(p), rounded)
+			registerObject(p, rounded, layout)
 			return unsafe.Pointer(p)
 		}
 	}
@@ -457,6 +462,12 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		runtimeFatal("out of memory")
 	}
 
+	// Zero first, then register, as in the fast path. Unlike there, the zeroing
+	// happens under gcLock: this region is not covered by a thread's reserved
+	// hole (large objects and overflow blocks), so the collector could treat it
+	// as free until it is registered, and no collection can run while the lock
+	// is held.
+	memzero(unsafe.Pointer(addr), rounded)
 	registerObject(addr, rounded, layout)
 	gcLock.Unlock()
 
@@ -466,7 +477,6 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		wakeFinalizer()
 	}
 
-	memzero(unsafe.Pointer(addr), rounded)
 	return unsafe.Pointer(addr)
 }
 

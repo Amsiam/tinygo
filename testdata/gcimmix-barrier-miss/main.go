@@ -1,9 +1,13 @@
-// Negative test for the barrier coverage checker (build with
+// Test for the barrier coverage checker (build with
 // -gc=immix -tags=gcbarrier,gccheck). The program writes pointers into mature
-// objects in ways the compiler's write barrier cannot see, so the checker must
-// abort. Run it with one argument naming the case: "uintptr", "copy" or "append".
-// Without an argument it only does stores that go through the barrier and must
-// finish normally.
+// objects and the checker must abort only when the write was invisible to the
+// write barrier. Run it with one argument naming the case:
+//
+//	"uintptr": a pointer written as an integer. Invisible: the checker must abort.
+//	"copy", "append", "clear": range writes (memmove, memset). Covered by the
+//	    bulk barrier: must finish normally.
+//
+// Without an argument it does an ordinary pointer store and finishes normally.
 package main
 
 import (
@@ -44,6 +48,9 @@ func main() {
 	case "append":
 		// Appending within capacity writes the new element with a memmove.
 		sinkExtra = append(sinkExtra, b)
+	case "clear":
+		// Zeroing pointer fields (a memset) overwrites them too.
+		clear(sinkNodes)
 	default:
 		a.next = b // an ordinary store: has a barrier
 	}

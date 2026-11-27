@@ -380,7 +380,7 @@ func CompilePackage(moduleName string, pkg *loader.Package, ssaPkg *ssa.Package,
 		// calls but which no Go code refers to.
 		// Nothing in the IR refers to them yet, so list them in llvm.used to
 		// keep them alive until the transform pass has inserted the calls.
-		for _, name := range []string{"gcWriteBarrier", "gcWriteBarrierSlow"} {
+		for _, name := range []string{"gcWriteBarrier", "gcWriteBarrierSlow", "gcBulkWriteBarrier", "gcBulkWriteBarrierSlow"} {
 			_, llvmFn := c.getFunction(c.program.ImportedPackage("runtime").Members[name].(*ssa.Function))
 			llvmutil.AppendToGlobal(c.mod, "llvm.used", llvmFn)
 		}

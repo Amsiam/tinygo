@@ -5,6 +5,10 @@ target triple = "x86_64-unknown-linux-gnu"
 @globalStruct = global { ptr, i64 } zeroinitializer
 
 declare void @runtime.gcWriteBarrier(ptr)
+declare void @runtime.gcBulkWriteBarrier(ptr, i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
 
 ; A pointer stored through a pointer argument may be a heap field.
 define void @storeThroughArg(ptr %obj, ptr %value) {
@@ -80,5 +84,27 @@ define void @runtime.storeInRuntime(ptr %obj, ptr %value) {
 
 define void @"(*runtime.T).store"(ptr %obj, ptr %value) {
   store ptr %value, ptr %obj
+  ret void
+}
+
+; Range writes (copy, append, clear, large struct assignment) overwrite pointer
+; fields without individual stores: one bulk barrier before each of them.
+define void @bulkWrites(ptr %dst, ptr %src, i64 %n) {
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)
+  call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)
+  call void @llvm.memset.p0.i64(ptr %dst, i8 0, i64 %n, i1 false)
+  ret void
+}
+
+; Range writes into the stack or a global need no barrier.
+define void @bulkWriteToStack(ptr %src, i64 %n) {
+  %buf = alloca [64 x i8]
+  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %src, i64 %n, i1 false)
+  ret void
+}
+
+; The allocator only writes memory it just handed out: exempt.
+define void @runtime.alloc(ptr %mem, i64 %n) {
+  call void @llvm.memset.p0.i64(ptr %mem, i8 0, i64 %n, i1 false)
   ret void
 }

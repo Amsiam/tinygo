@@ -31,6 +31,7 @@ package runtime
 // field, and stores made by the runtime itself (bulk barriers, next step).
 
 import (
+	"math/bits"
 	"sync/atomic"
 	"unsafe"
 )
@@ -69,12 +70,16 @@ func barrierHeapGrew() { gcHeapSpan = heapBlocks << blockShift }
 //
 //go:inline
 func gcWriteBarrier(addr unsafe.Pointer) {
+	if gcCheck {
+		checkNotePending(uintptr(addr), unsafe.Sizeof(uintptr(0)))
+	}
 	off := uintptr(addr) - heapBase
 	if off < gcHeapSpan {
 		w := *(*uint64)(unsafe.Add(unloggedBits, (off>>9)<<3))
 		if w>>((off>>3)&63)&1 != 0 {
 			gcWriteBarrierSlow(addr)
 		}
+		barrierDelay()
 	}
 }
 
@@ -82,7 +87,12 @@ func gcWriteBarrier(addr unsafe.Pointer) {
 //
 //go:noinline
 func gcWriteBarrierSlow(addr unsafe.Pointer) {
-	i := (uintptr(addr) - heapBase) >> 3
+	barrierLogWord((uintptr(addr) - heapBase) >> 3)
+}
+
+// barrierLogWord logs the heap word with index i (address heapBase + 8*i) if it
+// is still unlogged.
+func barrierLogWord(i uintptr) {
 	mask := uint64(1) << (i & 63)
 	// Clearing the bit atomically makes exactly one thread the logger.
 	if atomic.AndUint64(bmWord(unloggedBits, i), ^mask)&mask == 0 {
@@ -93,9 +103,77 @@ func gcWriteBarrierSlow(addr unsafe.Pointer) {
 		runtimeFatal("gc: write barrier log overflow")
 	}
 	e := (*barrierEntry)(unsafe.Add(barrierLog, uintptr(n)*unsafe.Sizeof(barrierEntry{})))
-	e.addr = uintptr(addr)
-	e.old = *(*uintptr)(addr)
+	e.addr = heapBase + i<<3
+	e.old = *(*uintptr)(unsafe.Pointer(e.addr))
 	atomic.AddUint64(&barrierSlowN, 1)
+}
+
+// gcBulkWriteBarrier is called before memcpy, memmove and memset overwrite the
+// size bytes at dst (the compiler inserts it, see transform/writebarrier.go).
+// Those operations write pointer fields without the compiler seeing individual
+// stores, so every field of the range that is still unlogged gets logged,
+// treating every word as a potential pointer field. That is harmless: the
+// collector ignores values that do not point into the heap. Destinations that
+// hold no pointers (noscan objects, young objects) have no unlogged bits, so
+// this costs one bitmap word per 512 bytes of the range and logs nothing.
+//
+// The first part is inlined at every call: copies are mostly small and mostly
+// have nothing to log, so a range outside the heap, or a short range whose few
+// bitmap bits are all clear, returns without a call.
+//
+//go:inline
+func gcBulkWriteBarrier(dst unsafe.Pointer, size uintptr) {
+	if gcCheck {
+		checkNotePending(uintptr(dst), size)
+	}
+	off := uintptr(dst) - heapBase
+	if size == 0 || off >= gcHeapSpan {
+		return
+	}
+	if size <= 64 {
+		first, last := off>>3, (off+size-1)>>3
+		if first>>6 == last>>6 { // inside one bitmap word
+			w := *(*uint64)(unsafe.Add(unloggedBits, (first>>6)<<3))
+			if w&(^uint64(0)>>(63-(last-first))<<(first&63)) == 0 {
+				return
+			}
+		}
+	}
+	gcBulkWriteBarrierSlow(dst, size)
+}
+
+// gcBulkWriteBarrierSlow is the general case of gcBulkWriteBarrier.
+//
+//go:noinline
+func gcBulkWriteBarrierSlow(dst unsafe.Pointer, size uintptr) {
+	off := uintptr(dst) - heapBase
+	if off >= gcHeapSpan {
+		return
+	}
+	end := off + size // exclusive
+	if end > gcHeapSpan {
+		end = gcHeapSpan
+	}
+	first := off >> 3
+	last := (end - 1) >> 3 // inclusive word index
+	for wi := first >> 6; wi <= last>>6; wi++ {
+		w := *(*uint64)(unsafe.Add(unloggedBits, wi<<3))
+		if w == 0 {
+			continue
+		}
+		// Keep only the bits inside [first, last].
+		if wi == first>>6 {
+			w &= ^uint64(0) << (first & 63)
+		}
+		if wi == last>>6 {
+			w &= ^uint64(0) >> (63 - last&63)
+		}
+		for w != 0 {
+			b := uintptr(bits.TrailingZeros64(w))
+			w &= w - 1
+			barrierLogWord(wi<<6 + b)
+		}
+	}
 }
 
 // bitRange sets (or clears) the bits [lo, hi] of the unlogged bitmap. Only the

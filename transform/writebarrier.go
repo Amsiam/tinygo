@@ -14,14 +14,13 @@ package transform
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 
 	"tinygo.org/x/go-llvm"
 )
 
 // writeBarrierFunctions are the runtime functions the barrier pass relies on.
-var writeBarrierFunctions = []string{"runtime.gcWriteBarrier", "runtime.gcWriteBarrierSlow"}
+var writeBarrierFunctions = []string{"runtime.gcWriteBarrier", "runtime.gcWriteBarrierSlow", "runtime.gcBulkWriteBarrier", "runtime.gcBulkWriteBarrierSlow"}
 
 // WriteBarrierStats counts what AddWriteBarriers did, for tests and debugging.
 type WriteBarrierStats struct {
@@ -29,6 +28,9 @@ type WriteBarrierStats struct {
 	StackOrGlobal int // pointer stores skipped because the target is a stack slot or global
 	Volatile      int // pointer stores skipped because they are volatile (device registers)
 	Calls         int // barrier calls inserted (an aggregate store needs one per pointer field)
+	Bulk          int // bulk barrier calls inserted (memcpy/memmove/memset and aggregate stores)
+	Aggregate     int // of which: stores of a struct or array holding several pointers
+	BulkSkipped   int // memcpy/memmove/memset calls into a stack slot or global
 }
 
 // barrierExempt reports whether a function must not run the barrier: the
@@ -37,13 +39,24 @@ type WriteBarrierStats struct {
 // maps, tasks) that the collector has to see like any other. The collector's own
 // code mostly writes uintptr values and off-heap memory, which never need a
 // barrier, and the barrier's range check ignores stores outside the heap.
+//
+// runtime.alloc and runtime.allocSlow are exempt too: they only write memory that
+// was just handed out (young, so nothing there is unlogged) and the zeroing of
+// every new object would otherwise pay for a bulk barrier it can never need.
 func barrierExempt(name string) bool {
-	return strings.HasPrefix(name, "runtime.gcWriteBarrier")
+	return strings.HasPrefix(name, "runtime.gcWriteBarrier") || strings.HasPrefix(name, "runtime.gcBulkWriteBarrier") ||
+		name == "runtime.alloc" || name == "runtime.allocSlow"
 }
 
-// maxBarrierFields limits how many barrier calls a single aggregate store may
-// need. Larger ones would need a bulk barrier, which is not implemented here.
-const maxBarrierFields = 256
+// bulkIntrinsic reports whether callee is an LLVM intrinsic that writes a range
+// of memory: its destination is operand 0 and its length operand 2.
+func bulkIntrinsic(callee llvm.Value) bool {
+	if callee.IsNil() {
+		return false
+	}
+	name := callee.Name()
+	return strings.HasPrefix(name, "llvm.memcpy.") || strings.HasPrefix(name, "llvm.memmove.") || strings.HasPrefix(name, "llvm.memset.")
+}
 
 // AddWriteBarriers inserts write barrier calls into every function that is not
 // part of the runtime. See the file comment.
@@ -54,11 +67,20 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 		return stats, errors.New("write barrier requested but runtime.gcWriteBarrier is missing (-tags=gcbarrier needs -gc=immix)")
 	}
 	barrierType := barrier.GlobalValueType()
+	bulk := mod.NamedFunction("runtime.gcBulkWriteBarrier")
+	if bulk.IsNil() {
+		return stats, errors.New("write barrier requested but runtime.gcBulkWriteBarrier is missing")
+	}
+	bulkType := bulk.GlobalValueType()
 
 	ctx := mod.Context()
 	// The fast path must be inlined at every store, and the slow path must not
 	// be, whatever the optimization level.
 	barrier.AddFunctionAttr(ctx.CreateEnumAttribute(llvm.AttributeKindID("alwaysinline"), 0))
+	bulk.AddFunctionAttr(ctx.CreateEnumAttribute(llvm.AttributeKindID("alwaysinline"), 0))
+	if slow := mod.NamedFunction("runtime.gcBulkWriteBarrierSlow"); !slow.IsNil() {
+		slow.AddFunctionAttr(ctx.CreateEnumAttribute(llvm.AttributeKindID("noinline"), 0))
+	}
 	if slow := mod.NamedFunction("runtime.gcWriteBarrierSlow"); !slow.IsNil() {
 		slow.AddFunctionAttr(ctx.CreateEnumAttribute(llvm.AttributeKindID("noinline"), 0))
 	}
@@ -67,7 +89,7 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 	targetData := llvm.NewTargetData(mod.DataLayout())
 	defer targetData.Dispose()
 	i8 := ctx.Int8Type()
-	intptr := targetData.IntPtrType()
+	intptr := ctx.IntType(targetData.PointerSize() * 8) // not IntPtrType(): that one belongs to the global context
 
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 		if fn.IsDeclaration() || barrierExempt(fn.Name()) {
@@ -78,12 +100,23 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 			inst    llvm.Value
 			addr    llvm.Value
 			offsets []uint64
+			length  llvm.Value // for a bulk barrier; nil for single stores
 		}
 		var work []pending
 		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
 			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
 				var stored, addr llvm.Value
 				switch inst.InstructionOpcode() {
+				case llvm.Call:
+					if callee := inst.CalledValue(); bulkIntrinsic(callee) {
+						dst := inst.Operand(0)
+						if targetsStackOrGlobal(dst) {
+							stats.BulkSkipped++
+						} else {
+							work = append(work, pending{inst: inst, addr: dst, length: inst.Operand(2)})
+						}
+					}
+					continue
 				case llvm.Store:
 					stored, addr = inst.Operand(0), inst.Operand(1)
 				case llvm.AtomicRMW:
@@ -94,10 +127,7 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 				default:
 					continue
 				}
-				offsets, err := pointerOffsets(targetData, stored.Type())
-				if err != nil {
-					return stats, fmt.Errorf("%s: %w", fn.Name(), err)
-				}
+				offsets := pointerOffsets(targetData, stored.Type())
 				if len(offsets) == 0 {
 					continue
 				}
@@ -112,11 +142,35 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 					stats.StackOrGlobal++
 					continue
 				}
-				work = append(work, pending{inst, addr, offsets})
+				p := pending{inst: inst, addr: addr, offsets: offsets}
+				if len(offsets) > 1 {
+					// An aggregate with several pointers: one bulk barrier over
+					// the whole value, right before the store. Separate barriers
+					// per field would put a long stretch of code between the
+					// first barrier and the store, a wide window for a thread
+					// stopped by the collector (see the coverage checker).
+					p.offsets = nil
+					p.length = llvm.ConstInt(intptr, targetData.TypeAllocSize(stored.Type()), false)
+					stats.Aggregate++
+				}
+				work = append(work, p)
 			}
 		}
 		for _, w := range work {
 			builder.SetInsertPointBefore(w.inst)
+			if !w.length.IsNil() {
+				length := w.length
+				if length.Type().IntTypeWidth() != intptr.IntTypeWidth() {
+					length = builder.CreateZExtOrBitCast(length, intptr, "wb.len")
+				}
+				args := []llvm.Value{w.addr, length}
+				for _, pt := range bulkType.ParamTypes()[2:] {
+					args = append(args, llvm.Undef(pt))
+				}
+				builder.CreateCall(bulkType, bulk, args, "")
+				stats.Bulk++
+				continue
+			}
 			for _, off := range w.offsets {
 				fieldAddr := w.addr
 				if off != 0 {
@@ -137,12 +191,17 @@ func AddWriteBarriers(mod llvm.Module) (WriteBarrierStats, error) {
 	return stats, nil
 }
 
-// pointerOffsets returns the byte offsets of all pointers inside a value of type
-// t, in order. A store of a struct or array value writes each of them.
-func pointerOffsets(td llvm.TargetData, t llvm.Type) ([]uint64, error) {
+// pointerOffsets returns the byte offsets of the pointers inside a value of type
+// t, in order, but stops after finding two: callers only need to tell apart no
+// pointer, one pointer (barrier on that field) and several (bulk barrier over the
+// whole value).
+func pointerOffsets(td llvm.TargetData, t llvm.Type) []uint64 {
 	var offsets []uint64
-	var walk func(t llvm.Type, base uint64) error
-	walk = func(t llvm.Type, base uint64) error {
+	var walk func(t llvm.Type, base uint64)
+	walk = func(t llvm.Type, base uint64) {
+		if len(offsets) >= 2 {
+			return
+		}
 		switch t.TypeKind() {
 		case llvm.PointerTypeKind:
 			offsets = append(offsets, base)
@@ -153,32 +212,19 @@ func pointerOffsets(td llvm.TargetData, t llvm.Type) ([]uint64, error) {
 				if align > 1 {
 					off = (off + align - 1) / align * align
 				}
-				if err := walk(et, base+off); err != nil {
-					return err
-				}
+				walk(et, base+off)
 				off += td.TypeAllocSize(et)
 			}
 		case llvm.ArrayTypeKind:
 			et := t.ElementType()
 			size := td.TypeAllocSize(et)
-			for i := 0; i < t.ArrayLength(); i++ {
-				if err := walk(et, base+uint64(i)*size); err != nil {
-					return err
-				}
-				if len(offsets) > maxBarrierFields {
-					return fmt.Errorf("store of an aggregate with more than %d pointers needs a bulk barrier", maxBarrierFields)
-				}
+			for i := 0; i < t.ArrayLength() && len(offsets) < 2; i++ {
+				walk(et, base+uint64(i)*size)
 			}
 		}
-		if len(offsets) > maxBarrierFields {
-			return fmt.Errorf("store of an aggregate with more than %d pointers needs a bulk barrier", maxBarrierFields)
-		}
-		return nil
 	}
-	if err := walk(t, 0); err != nil {
-		return nil, err
-	}
-	return offsets, nil
+	walk(t, 0)
+	return offsets
 }
 
 // targetsStackOrGlobal reports whether addr provably points into a stack slot or

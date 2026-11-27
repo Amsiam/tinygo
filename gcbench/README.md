@@ -76,22 +76,35 @@ numbers inside one dataset.
 ## Write barrier overhead (M3)
 
 `tinygo-immix-barrier` is Immix built with `-tags=gcbarrier`: the compiler
-inserts a barrier before every pointer store (user code and the rest of the
-runtime) and the collector marks the fields of surviving objects "unlogged", so
-the slow path runs. Nothing consumes the log yet, so this measures the barrier's
-own cost. Results (10 runs, same session): `results/barrier-summary.md`,
-`results/barrier-raw.csv`.
+inserts a barrier before every pointer store and a bulk barrier before every
+`memcpy`/`memmove`/`memset` (so `copy`, `append`, maps, channels and the
+runtime's own copies are covered too), and the collector marks the fields of
+surviving objects "unlogged", so the slow path runs. Nothing consumes the log
+yet, so this measures the barrier's own cost. Results (10 runs, same session):
+`results/barrier-summary.md`, `results/barrier-raw.csv`.
 
-| Program | barrier off (ms) | barrier on (ms) | overhead | p99 pause off / on (us) |
+| Program | barrier off (ms) | barrier on (ms) | overhead | peak RSS off / on (MiB) |
 |---|---|---|---|---|
-| bintrees | 1132.8 | 1265.8 | +11.7% | 15883 / 17436 |
-| mapcache | 1024.5 | 1058.1 | +3.3% | 4985 / 5411 |
-| jsonloop | 941.0 | 1036.2 | +10.1% | 1243 / 1760 |
-| prodcons | 1325.2 | 1440.4 | +8.7% | 1146 / 1634 |
+| bintrees | 1149.2 | 1359.3 | +18.3% | 21.7 / 21.9 |
+| mapcache | 1036.3 | 1180.6 | +13.9% | 51.6 / 56.3 |
+| jsonloop | 1188.3 | 1119.3 | -5.8% (noise, see below) | 16.2 / 16.4 |
+| prodcons | 1487.5 | 1618.3 | +8.8% | 15.9 / 16.2 |
 
-Peak RSS grows by under 0.7 MiB. The p99 pause grows 9 to 43% (the collector has
-extra work: it sets the unlogged bits of every surviving object). Only the
-compiler-inserted barrier is measured; the bulk barriers for the runtime's own
-copies (`copy`, `append`, maps, channels) are not implemented yet, so this is a
-lower bound. An earlier measurement, taken while the rest of the runtime was
-still exempt from the barrier, gave +5.6% to +10.6%, the same within noise.
+p99 pauses are within +-10% of the barrier-off runs in this session.
+
+How the numbers moved while the barrier was completed (overhead on the same four
+programs, barrier on vs off): compiler-inserted stores only, with the rest of the
+runtime exempt: +3% to +11%. Adding bulk barriers for range writes, with an
+out-of-line call: +11.9% to +32.8%. Inlining a fast path for short ranges (this
+table): +8.8% to +18.3%. The first figures were low only because `copy`, `append`
+and the runtime's own copies were not covered yet.
+
+Caveats:
+* The jsonloop "barrier off" run is about 100 to 190 ms slower than the same
+  program in other sessions (about 1000 to 1070 ms), which makes this session's
+  difference meaningless for that row. Read it as roughly 0 to +10%.
+* The bulk barrier cannot tell pointer words from integer words in a range
+  without a pointer layout per object, so it logs every unlogged word. Storing the
+  layout (needed anyway for reference counting in M4) should remove that cost.
+* This is a lower bound for a complete collector: the barrier's work in a
+  reference-counting collector (processing the log) is not measured here.

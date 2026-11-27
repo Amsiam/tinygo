@@ -20,11 +20,22 @@ package runtime
 //   - the old or new value must point into the heap, because that is all
 //     reference counting would need to know about.
 //
-// On any miss the program aborts with the field address, the object, the
+// One kind of write is excused: a thread can be stopped by the collector's signal
+// after it passed the write barrier but before its store. The collector then ends
+// the epoch and marks the field unlogged, and the thread's store lands in the new
+// epoch without logging. That is the barrier atomicity problem of milestone M5,
+// not a missing barrier. Each thread records the range of its most recent barrier
+// (noted in gcWriteBarrier); at the end of every collection those ranges are
+// copied (barrierSnapshot), and at the next check a changed word inside one of
+// them is counted as excused instead of reported. The effect shows up one epoch
+// late, which is why the ranges of the boundary are what matters.
+//
+// On any other miss the program aborts with the field address, the object, the
 // offset inside it and the old and new values.
 
 import (
 	"internal/gclayout"
+	"internal/task"
 	"math/bits"
 	"unsafe"
 )
@@ -72,10 +83,46 @@ func layoutIsPointer(layout, wordIdx uintptr) bool {
 	}
 }
 
+// checkNotePending records the range this thread is about to write.
+func checkNotePending(addr, size uintptr) {
+	if a := task.CurrentGCAlloc(); a != nil {
+		a.PendingAddr, a.PendingSize = addr, size
+	}
+}
+
+const maxBoundaryRanges = 4096
+
+var (
+	checkBoundary  [maxBoundaryRanges][2]uintptr // pending {address, size} of every thread at the last epoch end
+	checkBoundaryN int
+	checkExcused   uint64 // total, since the program started
+)
+
+// checkSaveThread copies one thread's pending range (world stopped).
+func checkSaveThread(a *task.GCAlloc) {
+	if a.PendingSize != 0 && checkBoundaryN < maxBoundaryRanges {
+		checkBoundary[checkBoundaryN] = [2]uintptr{a.PendingAddr, a.PendingSize}
+		checkBoundaryN++
+	}
+}
+
+// pendingStore reports whether some thread had passed the barrier for addr, but
+// maybe not stored yet, when the last epoch ended.
+func pendingStore(addr uintptr) bool {
+	for i := 0; i < checkBoundaryN; i++ {
+		if addr >= checkBoundary[i][0] && addr < checkBoundary[i][0]+checkBoundary[i][1] {
+			return true
+		}
+	}
+	return false
+}
+
 // barrierSnapshot copies all currently unlogged words into the shadow heap. It
 // runs at the end of a collection with the world stopped, after the sweep set
 // the bits of the surviving objects.
 func barrierSnapshot() {
+	checkBoundaryN = 0
+	task.ForEachGCAllocStopped(checkSaveThread)
 	n := (gcHeapSpan>>3 + 63) / 64
 	for wi := uintptr(0); wi < n; wi++ {
 		w := *(*uint64)(unsafe.Add(unloggedBits, wi*8))
@@ -109,17 +156,30 @@ func barrierCheck() {
 					continue // an integer or padding word, not a pointer field
 				}
 			}
+			if pendingStore(addr) {
+				checkExcused++
+				continue
+			}
 			reports++
 			if reports <= maxCheckReports {
 				print("gc check: write without barrier: field ", addr, " old ", old, " new ", cur)
 				if s, ok := findObject(addr); ok {
 					e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
-					print(" in object ", heapBase+s<<granuleShift, " size ", uint((e-s+1)<<granuleShift),
-						" offset ", uint(addr-(heapBase+s<<granuleShift)))
+					base := heapBase + s<<granuleShift
+					print(" in object ", base, " size ", uint((e-s+1)<<granuleShift),
+						" offset ", uint(addr-base), " layout ", *(*uintptr)(unsafe.Add(layoutTab, s*unsafe.Sizeof(uintptr(0)))))
+					// The object's first words help to identify what it is.
+					print(" words:")
+					for w := uintptr(0); w < 12 && base+w*8 < heapBase+(e+1)<<granuleShift; w++ {
+						print(" ", *(*uintptr)(unsafe.Pointer(base + w*8)))
+					}
 				}
 				println()
 			}
 		}
+	}
+	if gcStats && checkExcused != 0 {
+		println("gc check: writes excused as barrier/store race so far:", uint(checkExcused))
 	}
 	if reports != 0 {
 		println("gc check:", reports, "write(s) without a barrier since the last collection")

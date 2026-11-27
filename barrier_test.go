@@ -66,7 +66,7 @@ func TestImmixBarrierLogging(t *testing.T) {
 
 // TestImmixBarrierCoverageChecker checks that the coverage checker aborts when a
 // pointer is written in a way the barrier cannot see, and stays quiet when all
-// stores go through the barrier.
+// stores go through the barrier or the bulk barrier (copy, append, clear).
 func TestImmixBarrierCoverageChecker(t *testing.T) {
 	t.Parallel()
 	skipUnlessImmixHost(t)
@@ -76,9 +76,12 @@ func TestImmixBarrierCoverageChecker(t *testing.T) {
 		wantInOut string
 	}{
 		{"", false, "no violation detected"},
+		// A pointer written as an integer is invisible to the compiler.
 		{"uintptr", true, "write without barrier"},
-		{"copy", true, "write without barrier"},
-		{"append", true, "write without barrier"},
+		// Range writes are covered by the bulk barrier.
+		{"copy", false, "no violation detected"},
+		{"append", false, "no violation detected"},
+		{"clear", false, "no violation detected"},
 	} {
 		t.Run("case="+test.arg, func(t *testing.T) {
 			out, err := immixBarrierOutput(t, "testdata/gcimmix-barrier-miss/main.go", []string{test.arg}, "gcbarrier", "gccheck")
@@ -93,5 +96,21 @@ func TestImmixBarrierCoverageChecker(t *testing.T) {
 				t.Errorf("output should contain %q:\n%s", test.wantInOut, out)
 			}
 		})
+	}
+}
+
+// TestImmixBarrierRaceIsExcused checks that the coverage checker tells the
+// barrier/store race (a thread stopped between its barrier and its store) apart
+// from a missing barrier. The program only does correctly barriered stores; the
+// gccheckdelay tag widens the window so that the race happens in nearly every
+// run, and the checker must not abort.
+func TestImmixBarrierRaceIsExcused(t *testing.T) {
+	t.Parallel()
+	skipUnlessImmixHost(t)
+	for run := 0; run < 5; run++ {
+		out, err := immixBarrierOutput(t, "testdata/gcimmix-barrier-race/main.go", nil, "gcbarrier", "gccheck", "gccheckdelay")
+		if err != nil || !strings.Contains(out, "PASS") || strings.Contains(out, "missed write barrier") {
+			t.Fatalf("run %d: the checker aborted on the known race (err=%v):\n%s", run, err, out)
+		}
 	}
 }
