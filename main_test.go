@@ -36,6 +36,7 @@ import (
 const TESTDATA = "testdata"
 
 var testTarget = flag.String("target", "", "override test target")
+var testGC = flag.String("gc", "", "override the garbage collector used by the tests (e.g. immix)")
 
 func TestBuildAndRunBuildErrorReturnsNil(t *testing.T) {
 	config := &compileopts.Config{

@@ -254,6 +254,7 @@ func TestBuild(t *testing.T) {
 	t.Run("Host", func(t *testing.T) {
 		t.Parallel()
 		hostOptions := optionsFromTarget("", sema)
+		hostOptions.GC = *testGC // empty unless overridden with -gc
 		runPlatTests(hostOptions, tests, t)
 		for _, name := range gcStackNativeTests {
 			t.Run(name, func(t *testing.T) {

@@ -62,6 +62,16 @@ func NewConfig(options *compileopts.Options) (*compileopts.Config, error) {
 		GoMinorVersion: gorootMinor,
 		TestConfig:     options.TestConfig,
 	}
+	if config.GC() == "immix" {
+		// The Immix collector is only implemented and tested for this
+		// combination (see src/runtime/gc_immix.go).
+		if spec.GOOS != "linux" || spec.GOARCH != "amd64" {
+			return nil, fmt.Errorf("-gc=immix is only supported on linux/amd64, not %s/%s", spec.GOOS, spec.GOARCH)
+		}
+		if sched := config.Scheduler(); sched != "threads" && sched != "none" {
+			return nil, fmt.Errorf("-gc=immix needs -scheduler=threads or -scheduler=none, not %s", sched)
+		}
+	}
 	requestedPanicUnwind := options.PanicUnwind
 	if requestedPanicUnwind == "" {
 		requestedPanicUnwind = spec.PanicUnwind

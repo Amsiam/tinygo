@@ -87,11 +87,11 @@ var (
 	lineMarks                                         unsafe.Pointer
 	blockStates                                       unsafe.Pointer
 
-	// Mark stack (object start granules). If it fills up, marking continues but
+	// Mark queue (object start granules). If it fills up, marking continues but
 	// children are not pushed: markOverflow makes the collector rescan all
 	// marked objects until nothing is left unmarked (like the overflow
 	// handling in classic mark-sweep collectors).
-	markStack    unsafe.Pointer
+	markQueue    unsafe.Pointer
 	markTop      uintptr
 	markOverflow bool
 
@@ -217,7 +217,7 @@ func initHeap() {
 	pinBits = reserve(bitmapBytes)
 	lineMarks = reserve(maxBlocks * linesPerBlock)
 	blockStates = reserve(maxBlocks)
-	markStack = reserve(markStackEntries * 8)
+	markQueue = reserve(markStackEntries * 8)
 }
 
 // setHeapEnd is called to grow the heap. New blocks are zero in blockStates,
@@ -533,7 +533,7 @@ func markRoot(addr, root uintptr) {
 		markOverflow = true
 		return
 	}
-	*(*uintptr)(unsafe.Add(markStack, markTop*8)) = s
+	*(*uintptr)(unsafe.Add(markQueue, markTop*8)) = s
 	markTop++
 }
 
@@ -569,7 +569,7 @@ func drainMarkStack() {
 	for {
 		for markTop != 0 {
 			markTop--
-			scanObject(*(*uintptr)(unsafe.Add(markStack, markTop*8)))
+			scanObject(*(*uintptr)(unsafe.Add(markQueue, markTop*8)))
 		}
 		if !markOverflow {
 			return
@@ -600,6 +600,14 @@ func drainMarkStack() {
 		}
 	}
 }
+
+// With a single stack (scheduler none) gc_stack_raw.go scans the system stack
+// itself. Goroutine stacks on the heap only exist with the tasks scheduler,
+// which -gc=immix refuses at build time.
+func markCurrentGoroutineStack(sp uintptr) {
+	runtimeFatal("gc: goroutine stacks are not supported by immix")
+}
+func markLiveStack(sp uintptr) { runtimeFatal("gc: goroutine stacks are not supported by immix") }
 
 // ---------------------------------------------------------------------------
 // Collection.
