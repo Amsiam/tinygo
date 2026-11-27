@@ -363,11 +363,11 @@ func registerObject(addr, size uintptr, layout unsafe.Pointer) {
 	g := (addr - heapBase) >> granuleShift
 	if layout == gclayout.NoPtrs.AsPtr() {
 		bmSetAtomic(noscanBits, g)
+	} else if gcBarrier {
+		// Pointer-free objects are identified by the noscan bit and need no id.
+		recordLayout(g, layout)
 	}
 	bmSetAtomic(endBits, g+size>>granuleShift-1)
-	if gcBarrier && gcCheck {
-		checkRecordLayout(g, layout)
-	}
 	bmSetAtomic(startBits, g)
 }
 

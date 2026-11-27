@@ -24,7 +24,6 @@ package runtime
 // offset inside it and the old and new values.
 
 import (
-	"internal/gclayout"
 	"math/bits"
 	"unsafe"
 )
@@ -34,42 +33,11 @@ const gcCheck = true
 const maxCheckReports = 16
 
 var (
-	shadow    unsafe.Pointer // copy of every unlogged word at the end of the last collection
-	layoutTab unsafe.Pointer // the layout passed to alloc, per object start granule
+	shadow unsafe.Pointer // copy of every unlogged word at the end of the last collection
 )
-
-const checkSizeBits = 4 + unsafe.Sizeof(uintptr(0))/4
 
 func initCheck() {
 	shadow = reserve(maxBlocks << blockShift)
-	layoutTab = reserve(maxBlocks * granulesPerBlock * unsafe.Sizeof(uintptr(0)))
-}
-
-// checkRecordLayout remembers the layout of the object starting at granule g.
-func checkRecordLayout(g uintptr, layout unsafe.Pointer) {
-	*(*uintptr)(unsafe.Add(layoutTab, g*unsafe.Sizeof(uintptr(0)))) = uintptr(layout)
-}
-
-// layoutIsPointer reports whether word number wordIdx of an object with the given
-// layout is a pointer field. The layout encodings are described in gc_precise.go.
-func layoutIsPointer(layout, wordIdx uintptr) bool {
-	switch {
-	case layout == uintptr(gclayout.Conservative):
-		return true
-	case layout&1 != 0:
-		size := (layout >> 1) & (1<<checkSizeBits - 1)
-		if size == 0 {
-			return false
-		}
-		return (layout>>(1+checkSizeBits))>>(wordIdx%size)&1 != 0
-	default:
-		size := *(*uintptr)(unsafe.Pointer(layout))
-		if size == 0 {
-			return false
-		}
-		pos := wordIdx % size
-		return *(*byte)(unsafe.Add(unsafe.Pointer(layout), unsafe.Sizeof(uintptr(0))+pos/8))>>(pos%8)&1 != 0
-	}
 }
 
 // barrierSnapshot copies all currently unlogged words into the shadow heap. It
@@ -104,8 +72,7 @@ func barrierCheck() {
 				continue
 			}
 			if s, ok := findObject(addr); ok {
-				layout := *(*uintptr)(unsafe.Add(layoutTab, s*unsafe.Sizeof(uintptr(0))))
-				if !layoutIsPointer(layout, (addr-(heapBase+s<<granuleShift))/unsafe.Sizeof(uintptr(0))) {
+				if bmGet(noscanBits, s) || !wordIsPointer(s, (addr-(heapBase+s<<granuleShift))/unsafe.Sizeof(uintptr(0))) {
 					continue // an integer or padding word, not a pointer field
 				}
 			}
@@ -116,7 +83,7 @@ func barrierCheck() {
 					e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
 					base := heapBase + s<<granuleShift
 					print(" in object ", base, " size ", uint((e-s+1)<<granuleShift),
-						" offset ", uint(addr-base), " layout ", *(*uintptr)(unsafe.Add(layoutTab, s*unsafe.Sizeof(uintptr(0)))))
+						" offset ", uint(addr-base), " layout id ", uint(*(*uint16)(unsafe.Add(layoutIDs, s*2))))
 					// The object's first words help to identify what it is.
 					print(" words:")
 					for w := uintptr(0); w < 12 && base+w*8 < heapBase+(e+1)<<granuleShift; w++ {

@@ -58,6 +58,7 @@ var (
 func initBarrier() {
 	words := maxBlocks * blockSize / 8
 	unloggedBits = reserve((words + 63) / 64 * 8)
+	initLayouts()
 	barrierLog = reserve(barrierLogEntries * unsafe.Sizeof(barrierEntry{}))
 	gcHeapSpan = heapBlocks << blockShift
 	if gcCheck {
@@ -209,7 +210,54 @@ func barrierObjectLive(s, e uintptr) {
 	if bmGet(noscanBits, s) {
 		return
 	}
-	unloggedRange(s*2, (e+1)*2-1, true) // a granule is two pointer-sized words
+	// A granule is two pointer-sized words. Only the words the layout says are
+	// pointers become unlogged; the others are never the target of a barrier.
+	layout, known := layoutOf(s)
+	if !known {
+		unloggedRange(s*2, (e+1)*2-1, true)
+		return
+	}
+	first, n := s*2, (e+1-s)*2
+	if layout&1 != 0 {
+		// Inline layout: decode it once and set the bits a 64-word chunk at a time.
+		size := (layout >> 1) & (1<<checkSizeBits - 1)
+		if size == 0 {
+			return
+		}
+		pat := layout >> (1 + checkSizeBits)
+		for done := uintptr(0); done < n; done += 64 {
+			chunk := n - done
+			if chunk > 64 {
+				chunk = 64
+			}
+			var m uint64
+			for k := uintptr(0); k < chunk; k++ {
+				m |= uint64(pat>>((done+k)%size)&1) << k
+			}
+			unloggedOr(first+done, m)
+		}
+		return
+	}
+	for k := uintptr(0); k < n; k++ {
+		if layoutIsPointer(layout, k) {
+			bmSet(unloggedBits, first+k)
+		}
+	}
+}
+
+// unloggedOr sets the bits of m (bit k is word i+k) in the unlogged bitmap. The
+// world is stopped, so plain read-modify-writes are fine. The 64 bits may
+// straddle two bitmap words.
+func unloggedOr(i uintptr, m uint64) {
+	if m == 0 {
+		return
+	}
+	w := bmWord(unloggedBits, i)
+	sh := i & 63
+	*w |= m << sh
+	if sh != 0 && m>>(64-sh) != 0 {
+		*bmWord(unloggedBits, i+64) |= m >> (64 - sh)
+	}
 }
 
 // barrierObjectDead clears the bits of a reclaimed object so that a new object

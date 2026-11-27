@@ -19,4 +19,4 @@ func barrierEpochEnd()               {}
 func barrierSnapshot()               {}
 func barrierCheck()                  {}
 
-func checkRecordLayout(g uintptr, layout unsafe.Pointer) {}
+func recordLayout(g uintptr, layout unsafe.Pointer) {}

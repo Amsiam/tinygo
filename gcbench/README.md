@@ -85,10 +85,20 @@ yet, so this measures the barrier's own cost. Results (10 runs, same session):
 
 | Program | barrier off (ms) | barrier on (ms) | overhead | peak RSS off / on (MiB) |
 |---|---|---|---|---|
-| bintrees | 1149.2 | 1359.3 | +18.3% | 21.7 / 21.9 |
-| mapcache | 1036.3 | 1180.6 | +13.9% | 51.6 / 56.3 |
-| jsonloop | 1188.3 | 1119.3 | -5.8% (noise, see below) | 16.2 / 16.4 |
-| prodcons | 1487.5 | 1618.3 | +8.8% | 15.9 / 16.2 |
+| bintrees | 1164.5 | 1500.4 | +28.8% | 21.6 / 23.6 |
+| mapcache | 1096.3 | 1287.4 | +17.4% | 51.7 / 57.6 |
+| jsonloop | 952.0 | 1121.1 | +17.8% | 16.2 / 17.6 |
+| prodcons | 1143.8 | 1405.4 | +22.9% | 15.9 / 17.2 |
+
+These are the numbers after steps 4.0 (barrier/store race fix) and 4.1 (layout
+table). Same-session measurements of the committed 4.0 tree (barrier on): bintrees
+1389.8, mapcache 1287.7, jsonloop 1119.4, prodcons 1339.2 ms, i.e. +17.6% to
++21.0%. So 4.0's two thread-local stores per barrier cost a few points over the
+earlier +8.8% to +18.3%, and 4.1 adds about 5 to 8 points on the allocation-heavy
+programs (bintrees, prodcons) and nothing measurable on mapcache and jsonloop.
+The extra RSS is the layout ids (2 bytes per 16 byte granule that holds an object,
+decision D1). The previous "overhead" table is superseded; its numbers are in
+git history.
 
 p99 pauses are within +-10% of the barrier-off runs in this session.
 
@@ -103,8 +113,8 @@ Caveats:
 * The jsonloop "barrier off" run is about 100 to 190 ms slower than the same
   program in other sessions (about 1000 to 1070 ms), which makes this session's
   difference meaningless for that row. Read it as roughly 0 to +10%.
-* The bulk barrier cannot tell pointer words from integer words in a range
-  without a pointer layout per object, so it logs every unlogged word. Storing the
-  layout (needed anyway for reference counting in M4) should remove that cost.
+* Since step 4.1 only the pointer words of a surviving object are marked unlogged,
+  so the bulk barrier no longer logs integer words. That saved less than the
+  layout bookkeeping costs on these four programs.
 * This is a lower bound for a complete collector: the barrier's work in a
   reference-counting collector (processing the log) is not measured here.
