@@ -45,3 +45,30 @@ stddev per cell).
 * Standard Go is a different runtime (concurrent GC, different scheduler), so it
   is a reference point, not a like-for-like comparison.
 * The planned HTTP/JSON server benchmark is not written yet.
+
+## Tuning experiments (Immix, 10 runs each, mean)
+
+Two changes were tried after the first baseline, because the baseline showed the
+map cache using 92 MiB (stock: 50) and binary-trees running twice as many
+collections as the stock collectors.
+
+| Variant | bintrees ms / RSS MiB / p99 us | mapcache ms / RSS MiB / p99 us |
+|---|---|---|
+| first baseline | 1242 / 21.6 / 16995 | 1175 / 92.0 / 5364 |
+| hole search for medium objects + heap goal "free >= live" | 1225 / 28.8 / 25571 | 1356 / 69.0 / 5937 |
+| hole search for medium objects only (**kept**) | 1169 / 21.7 / 16353 | 1091 / 51.6 / 5221 |
+
+* **Kept: hole search for medium objects.** Values over 256 B can only use
+  wholly free blocks (overflow allocation). A fragmented heap has plenty of free
+  lines but no free block, so allocation failed and the heap grew. Looking for a
+  hole that fits first removes that growth with no cost elsewhere.
+* **Rejected: heap goal of free space >= live data** (Go's default). It halves the
+  number of collections but raises memory use on three of four programs and
+  lengthens p99 pauses (binary-trees 16 to 26 ms), with no runtime gain.
+* A single early run suggested a large win from both changes (binary-trees
+  987 ms). The 10-run mean did not confirm it; a run-to-run standard deviation
+  of 170 ms on that program is why single runs should not be trusted.
+
+Note: absolute times differ between measurement sessions (the same Go binaries
+ran about 15% faster in the second session than in the first), so only compare
+numbers inside one dataset.

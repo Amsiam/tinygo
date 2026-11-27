@@ -294,6 +294,18 @@ func allocSmall(a *task.GCAlloc, size uintptr) uintptr {
 		if ovfPtr+size > ovfLimit {
 			b, ok := nextBlockWith(blockFree, &freeCursor)
 			if !ok {
+				// No wholly free block left. Before giving up (which would
+				// collect or grow the heap) look for a hole that is big enough:
+				// a fragmented heap can have plenty of free lines and no free
+				// block. Holes that are too small are skipped, and stay unused
+				// until the next collection.
+				for nextHole(a) {
+					if a.Ptr+size <= a.Limit {
+						p := a.Ptr
+						a.Ptr += size
+						return p
+					}
+				}
 				return 0
 			}
 			setBlockState(b, blockInUse)
@@ -424,10 +436,7 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		if !ranGC {
 			freeBytes := runGC()
 			ranGC = true
-			// Keep at least 33% headroom, like the block collector.
-			if freeBytes < (heapBlocks<<blockShift)/3 {
-				growHeap()
-			}
+			growAfterGC(freeBytes)
 			continue
 		}
 		if growHeap() {
@@ -450,6 +459,26 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 
 	memzero(unsafe.Pointer(addr), rounded)
 	return unsafe.Pointer(addr)
+}
+
+// growAfterGC grows the heap until the free space after a collection is at least
+// a third of the heap (the same headroom the block collector keeps).
+//
+// A larger target, "free space at least as large as the live data" (Go's default
+// heap goal), was measured and rejected: it halves the number of collections but
+// raises memory use and lengthens the p99 pause (see gcbench/README.md).
+func growAfterGC(freeBytes uintptr) {
+	for {
+		target := (heapBlocks << blockShift) / 3
+		if freeBytes >= target {
+			return
+		}
+		before := heapBlocks
+		if !growHeap() {
+			return
+		}
+		freeBytes += (heapBlocks - before) << blockShift
+	}
 }
 
 // allocManual allocates pointer-free memory that stays alive until free.
