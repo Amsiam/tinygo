@@ -58,6 +58,9 @@ func initBarrier() {
 	unloggedBits = reserve((words + 63) / 64 * 8)
 	barrierLog = reserve(barrierLogEntries * unsafe.Sizeof(barrierEntry{}))
 	gcHeapSpan = heapBlocks << blockShift
+	if gcCheck {
+		initCheck()
+	}
 }
 
 func barrierHeapGrew() { gcHeapSpan = heapBlocks << blockShift }
@@ -140,4 +143,7 @@ func barrierEpochEnd() {
 	}
 	atomic.StoreUint64(&barrierTop, 0)
 	atomic.StoreUint64(&barrierSlowN, 0)
+	if gcCheck {
+		barrierSnapshot()
+	}
 }

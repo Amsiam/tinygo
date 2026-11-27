@@ -76,19 +76,22 @@ numbers inside one dataset.
 ## Write barrier overhead (M3)
 
 `tinygo-immix-barrier` is Immix built with `-tags=gcbarrier`: the compiler
-inserts a barrier before every pointer store and the collector marks the fields
-of surviving objects "unlogged", so the slow path runs. Nothing consumes the log
-yet, so this measures the barrier's own cost. Results (10 runs, same session):
-`results/barrier-summary.md`, `results/barrier-raw.csv`.
+inserts a barrier before every pointer store (user code and the rest of the
+runtime) and the collector marks the fields of surviving objects "unlogged", so
+the slow path runs. Nothing consumes the log yet, so this measures the barrier's
+own cost. Results (10 runs, same session): `results/barrier-summary.md`,
+`results/barrier-raw.csv`.
 
-| Program | barrier off (ms) | barrier on (ms) | overhead |
-|---|---|---|---|
-| bintrees | 1121.7 | 1232.8 | +9.9% |
-| mapcache | 997.7 | 1053.5 | +5.6% |
-| jsonloop | 934.1 | 1024.2 | +9.6% |
-| prodcons | 1197.9 | 1324.3 | +10.6% |
+| Program | barrier off (ms) | barrier on (ms) | overhead | p99 pause off / on (us) |
+|---|---|---|---|---|
+| bintrees | 1132.8 | 1265.8 | +11.7% | 15883 / 17436 |
+| mapcache | 1024.5 | 1058.1 | +3.3% | 4985 / 5411 |
+| jsonloop | 941.0 | 1036.2 | +10.1% | 1243 / 1760 |
+| prodcons | 1325.2 | 1440.4 | +8.7% | 1146 / 1634 |
 
-Peak RSS grows by under 0.7 MiB. The p99 observed pause grows 7 to 44% (the
-collector has extra work: it sets the unlogged bits of every surviving object).
-Only the compiler-inserted barrier is measured; the bulk barriers for the
-runtime's own copies are not implemented yet, so this is a lower bound.
+Peak RSS grows by under 0.7 MiB. The p99 pause grows 9 to 43% (the collector has
+extra work: it sets the unlogged bits of every surviving object). Only the
+compiler-inserted barrier is measured; the bulk barriers for the runtime's own
+copies (`copy`, `append`, maps, channels) are not implemented yet, so this is a
+lower bound. An earlier measurement, taken while the rest of the runtime was
+still exempt from the barrier, gave +5.6% to +10.6%, the same within noise.

@@ -31,25 +31,14 @@ type WriteBarrierStats struct {
 	Calls         int // barrier calls inserted (an aggregate store needs one per pointer field)
 }
 
-// barrierExemptPrefixes are the packages whose code must not run the barrier:
-// the collector itself and the scheduler state it manipulates while the world is
-// stopped. The barrier in them would recurse into the collector. Stores these
-// packages make into user objects (maps, channels, append, copy) are covered by
-// explicit bulk barriers instead.
-var barrierExemptPrefixes = []string{
-	"runtime.", "(*runtime.", "(runtime.",
-	"runtime/", "(*runtime/", "(runtime/",
-	"internal/task.", "(*internal/task.", "(internal/task.",
-	"internal/gclayout.",
-}
-
+// barrierExempt reports whether a function must not run the barrier: the
+// barrier itself. Everything else, including the rest of the runtime, is
+// instrumented: the runtime stores pointers into heap objects (timers, channels,
+// maps, tasks) that the collector has to see like any other. The collector's own
+// code mostly writes uintptr values and off-heap memory, which never need a
+// barrier, and the barrier's range check ignores stores outside the heap.
 func barrierExempt(name string) bool {
-	for _, p := range barrierExemptPrefixes {
-		if strings.HasPrefix(name, p) {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(name, "runtime.gcWriteBarrier")
 }
 
 // maxBarrierFields limits how many barrier calls a single aggregate store may

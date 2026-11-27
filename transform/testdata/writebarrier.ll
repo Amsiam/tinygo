@@ -5,7 +5,6 @@ target triple = "x86_64-unknown-linux-gnu"
 @globalStruct = global { ptr, i64 } zeroinitializer
 
 declare void @runtime.gcWriteBarrier(ptr)
-declare void @runtime.gcWriteBarrierSlow(ptr)
 
 ; A pointer stored through a pointer argument may be a heap field.
 define void @storeThroughArg(ptr %obj, ptr %value) {
@@ -67,7 +66,13 @@ define i1 @atomicCompareSwap(ptr %obj, ptr %expected, ptr %value) {
   ret i1 %ok
 }
 
-; The runtime itself must not run the barrier.
+; The barrier itself must not run the barrier. Other runtime code does: the
+; runtime stores pointers into heap objects (timers, channels, maps) too.
+define void @runtime.gcWriteBarrierSlow(ptr %obj) {
+  store ptr null, ptr %obj
+  ret void
+}
+
 define void @runtime.storeInRuntime(ptr %obj, ptr %value) {
   store ptr %value, ptr %obj
   ret void

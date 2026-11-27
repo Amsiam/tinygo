@@ -7,9 +7,6 @@ target triple = "x86_64-unknown-linux-gnu"
 ; Function Attrs: alwaysinline
 declare void @runtime.gcWriteBarrier(ptr) #0
 
-; Function Attrs: noinline
-declare void @runtime.gcWriteBarrierSlow(ptr) #1
-
 define void @storeThroughArg(ptr %obj, ptr %value) {
   call void @runtime.gcWriteBarrier(ptr %obj)
   store ptr %value, ptr %obj, align 8
@@ -73,12 +70,20 @@ define i1 @atomicCompareSwap(ptr %obj, ptr %expected, ptr %value) {
   ret i1 %ok
 }
 
+; Function Attrs: noinline
+define void @runtime.gcWriteBarrierSlow(ptr %obj) #1 {
+  store ptr null, ptr %obj, align 8
+  ret void
+}
+
 define void @runtime.storeInRuntime(ptr %obj, ptr %value) {
+  call void @runtime.gcWriteBarrier(ptr %obj)
   store ptr %value, ptr %obj, align 8
   ret void
 }
 
 define void @"(*runtime.T).store"(ptr %obj, ptr %value) {
+  call void @runtime.gcWriteBarrier(ptr %obj)
   store ptr %value, ptr %obj, align 8
   ret void
 }

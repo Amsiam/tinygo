@@ -365,6 +365,9 @@ func registerObject(addr, size uintptr, layout unsafe.Pointer) {
 		bmSetAtomic(noscanBits, g)
 	}
 	bmSetAtomic(endBits, g+size>>granuleShift-1)
+	if gcBarrier && gcCheck {
+		checkRecordLayout(g, layout)
+	}
 	bmSetAtomic(startBits, g)
 }
 
@@ -708,6 +711,12 @@ func runGC() (freeBytes uintptr) {
 	// Queue finalizers of unreachable objects and resurrect those objects (and
 	// everything they reference) for this cycle. World is stopped, gcLock held.
 	scanFinalizers()
+
+	// Barrier coverage checker: bits and shadow still describe the epoch that
+	// is ending (the sweep below resets them).
+	if gcBarrier && gcCheck {
+		barrierCheck()
+	}
 
 	// Per-thread allocators: fold statistics and reserve current holes.
 	sinceBytes, sinceObjects = 0, 0

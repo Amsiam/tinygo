@@ -17,10 +17,11 @@ func TestAddWriteBarriers(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	// storeThroughArg, storeStruct (2), storeArray (3), atomicSwap and
-	// atomicCompareSwap get barriers; the stack and global stores are counted as
-	// skipped; the volatile store is skipped.
-	want := transform.WriteBarrierStats{Stores: 5, StackOrGlobal: 4, Volatile: 1, Calls: 1 + 2 + 3 + 1 + 1}
+	// storeThroughArg, storeStruct (2), storeArray (3), atomicSwap,
+	// atomicCompareSwap and the two runtime functions get barriers (the barrier
+	// itself does not); the stack and global stores are counted as skipped; the
+	// volatile store is skipped.
+	want := transform.WriteBarrierStats{Stores: 7, StackOrGlobal: 4, Volatile: 1, Calls: 1 + 2 + 3 + 1 + 1 + 1 + 1}
 	if stats != want {
 		t.Errorf("stats: got %+v, want %+v", stats, want)
 	}
