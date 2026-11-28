@@ -170,3 +170,57 @@ Caveats: the pause is measured by a probe goroutine and includes scheduler jitte
 (see above); the programs run about 1 s on heaps of tens of MiB; one machine; the
 number of collections is counted by each collector in its own way (lxr counts
 count-only collections too).
+
+## After the block-level sweep (step 4.5)
+
+The profile in `../../PROGRESS.md` (step 4.5) showed the sweep dominating an lxr
+pause, and `-gc=lxr` now sweeps per block in count-only collections. Same method
+(10 runs, one session; full tables in `results/eval45-summary.md`, raw data in
+`results/eval45-raw.csv`). The immix columns are re-measured in this session, so
+compare within the table, not with the table above.
+
+Runtime (ms):
+
+| benchmark | immix | immix + barrier | lxr before | lxr now |
+|---|---|---|---|---|
+| bintrees | 1226 ± 12 | 1595 ± 21 | 1414 ± 48 | **977 ± 9** |
+| mapcache | 1040 ± 28 | 1212 ± 30 | 1363 ± 32 | 1400 ± 63 |
+| jsonloop | 1005 ± 9 | 1200 ± 10 | 1234 ± 31 | 1162 ± 13 |
+| prodcons | 1365 ± 20 | 1686 ± 26 | 1767 ± 58 | 1657 ± 31 |
+
+p99 observed pause (us):
+
+| benchmark | immix | immix + barrier | lxr before | lxr now |
+|---|---|---|---|---|
+| bintrees | 16710 ± 340 | 20213 ± 402 | 24375 ± 1209 | 16867 ± 288 |
+| mapcache | 5147 ± 189 | 6876 ± 157 | 9944 ± 455 | 10104 ± 295 |
+| jsonloop | 1522 ± 110 | 1872 ± 109 | 1781 ± 162 | **74 ± 2** |
+| prodcons | 1331 ± 36 | 1977 ± 46 | 2935 ± 149 | 1863 ± 174 |
+
+Max observed pause (us), lxr now against immix: bintrees 23386 against 17947,
+mapcache 18830 against 6102, jsonloop 4609 against 2102, prodcons 5603 against
+3262. Peak RSS is unchanged from the table above.
+
+What changed in the picture:
+
+* **bintrees**: lxr is now faster than plain immix (977 against 1226 ms, outside the
+  spread) with the same p99 pause (16.9 against 16.7 ms). Its largest pause is
+  still longer (23.4 against 17.9 ms).
+* **jsonloop**: p99 pause 74 us against 1522 us for immix, about 20 times lower,
+  because count-only collections there take about 0.4 ms each. The largest pause is
+  worse (4.6 against 2.1 ms): that is a full collection, which costs more than an
+  immix collection (a trace plus the RC epoch plus a per-object sweep).
+* **prodcons**: faster than before (1657 against 1767 ms) but still slower than
+  immix, and p99 is still higher (1863 against 1331 us).
+* **mapcache**: no better. Its live data is large, so the pause is spent on live
+  objects and on the RC log, not on dead ones; lxr is slower than immix (1400
+  against 1040 ms) and its p99 is twice as long (10.1 against 5.1 ms).
+* In every program the largest pause got worse than immix's, since it is the full
+  collection. This design does not make full collections cheaper.
+
+Not fixed, and where the time goes (from the phase profile, mean of 3 runs, pause
+per program run): the RC log and decrement phases take 76 + 55 ms on bintrees, 132 +
+47 ms on mapcache, 54 + 53 ms on prodcons; the sweep of a program with a lot of live
+data (mapcache, 96 ms) still visits every live object. One attempted fix, testing
+the value of a word before looking at its layout, changed none of these phases
+(measured, then reverted), so the cost of those phases is not the layout lookup.
