@@ -14,5 +14,18 @@ const (
 	phaseSweep             // sweep every block
 	phaseEpochEnd          // barrier epoch end (pre-log, reset bits and log)
 	phaseResume            // resume the world
+	phaseLogScan           // RC: the loop over the log entries
+	phasePromote           // RC: scanning the fields of promoted objects
+	phaseDead              // RC: scanning the fields of dead objects
 	phaseCount
+)
+
+// Event counters of the profile.
+const (
+	cntEntries  = iota // log entries processed
+	cntPromoted        // objects promoted
+	cntDied            // objects that died
+	cntWords           // words looked at while scanning fields
+	cntPointers        // pointer words that led to findObject
+	cntCount
 )

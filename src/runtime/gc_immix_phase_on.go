@@ -12,12 +12,15 @@ const phaseReportEvery = 8
 
 var (
 	phaseTotal [phaseCount]int64 // nanoseconds
+	phaseCnts  [cntCount]uint64
 	phaseLast  int64
 	phaseGCs   uint64
 	phaseFulls uint64
 )
 
 func phaseStart() { phaseLast = nanotime() }
+
+func cnt(i int, n uint64) { phaseCnts[i] += n }
 
 func phase(i int) {
 	now := nanotime()
@@ -37,9 +40,13 @@ func phaseEnd() {
 	}
 	print("gc phases: n=", phaseGCs, " full=", phaseFulls)
 	var total int64
-	for i, name := range [...]string{"roots", "mark", "eroots", "elog", "edec", "fin", "threads", "sweep", "eend", "resume"} {
+	for i, name := range [...]string{"roots", "mark", "eroots", "elog", "edec", "fin", "threads", "sweep", "eend", "resume", "logscan", "promote", "dead"} {
 		print(" ", name, "=", phaseTotal[i]/1000)
 		total += phaseTotal[i]
 	}
-	println(" total_us=", total/1000)
+	print(" total_us=", total/1000)
+	for i, name := range [...]string{"entries", "promoted", "died", "words", "ptrs"} {
+		print(" ", name, "=", phaseCnts[i])
+	}
+	println()
 }

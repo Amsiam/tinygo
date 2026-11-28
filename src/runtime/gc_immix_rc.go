@@ -192,10 +192,12 @@ func rcScanFields(s uintptr, op int) {
 	e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
 	base := heapBase + s<<granuleShift
 	n := (e + 1 - s) * 2
+	cnt(cntWords, uint64(n))
 	for k := uintptr(0); k < n; k++ {
 		if !wordIsPointer(s, k) {
 			continue
 		}
+		cnt(cntPointers, 1)
 		t, ok := findObject(*(*uintptr)(unsafe.Pointer(base + k*8)))
 		if !ok {
 			continue
@@ -220,6 +222,7 @@ func rcScanFields(s uintptr, op int) {
 func rcDrainPromote() {
 	for promoteN != 0 {
 		promoteN--
+		cnt(cntPromoted, 1)
 		s := *(*uintptr)(unsafe.Add(promoteQ, promoteN*8))
 		// From now on stores to this object must be logged. The sweep would set
 		// the bits too, but the finalizer pass writes pointers into objects that
@@ -233,6 +236,7 @@ func rcDrainPromote() {
 func rcDrainDead() {
 	for deadN != 0 {
 		deadN--
+		cnt(cntDied, 1)
 		rcScanFields(*(*uintptr)(unsafe.Add(deadQ, deadN*8)), rcOpDec)
 	}
 }
@@ -252,8 +256,9 @@ func rcEpoch() {
 		rcDec(*(*uintptr)(unsafe.Add(rootPrev, i*8)))
 	}
 	rcLogDecrement(0, rcLogDone)
-	rcDrainDead()
 	phase(phaseEpochDec)
+	rcDrainDead()
+	phase(phaseDead)
 
 	if gcVerify {
 		rcVerify()
@@ -405,13 +410,16 @@ func rcPointerWord(s, k uintptr) bool { return wordIsPointer(s, k) }
 // from on, promotes what needs it, and returns the end of the log it covered.
 func rcLogProcess(from uintptr) uintptr {
 	end := uintptr(barrierTop)
+	cnt(cntEntries, uint64(end-from))
 	for i := from; i < end; i++ {
 		ent := (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
 		if t, ok := findObject(*(*uintptr)(unsafe.Pointer(ent.addr))); ok {
 			rcInc(t)
 		}
 	}
+	phase(phaseLogScan)
 	rcDrainPromote()
+	phase(phasePromote)
 	return end
 }
 

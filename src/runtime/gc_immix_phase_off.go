@@ -4,6 +4,7 @@ package runtime
 
 // Without -tags=gcphases the phase timers compile to nothing.
 
-func phaseStart() {}
-func phase(i int) {}
-func phaseEnd()   {}
+func phaseStart()         {}
+func phase(i int)         {}
+func cnt(i int, n uint64) {}
+func phaseEnd()           {}
