@@ -780,6 +780,7 @@ func runGC() (freeBytes uintptr) {
 		rcEpoch()
 		if rcByCounts {
 			rcRearmLogged()
+			phase(phaseEpochEnd) // profile: the re-arm is counted with the epoch end
 		}
 	}
 

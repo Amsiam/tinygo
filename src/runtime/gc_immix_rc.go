@@ -651,20 +651,21 @@ func sweepKeep(b, s uintptr) {
 
 // rcRearmLogged runs in a count-only collection after the RC epoch and before the
 // sweep. The sweep no longer re-arms every live object, so the fields that were
-// logged in the epoch that is ending (their unlogged bit is clear) get it back here,
-// if their object is still alive. Objects that died keep nothing: their bits are
-// cleared by the sweep.
+// logged in the epoch that is ending (their unlogged bit is clear) get it back here.
+//
+// It sets the bit of every entry without asking whether the object is still alive.
+// An entry exists only for a word whose bit was armed, which makes it a pointer
+// word, so setting it is always right for a live object. For a dead object it is
+// harmless: the sweep clears the bits of dead objects afterwards (the per-object
+// sweep and the large-object sweep in this pause, the lazy sweep when it reaches the
+// block). Asking findObject would be slow: a field inside a large object (a big map
+// bucket array) makes it walk back over every block of the object, which cost 4.5 s
+// over a mapcache run.
 func rcRearmLogged() {
 	end := uintptr(barrierTop)
 	for i := uintptr(0); i < end; i++ {
 		ent := (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
-		s, ok := findObject(ent.addr)
-		if !ok || rcGet(rcTable, s) == 0 {
-			continue
-		}
-		if k := (ent.addr - (heapBase + s<<granuleShift)) / unsafe.Sizeof(uintptr(0)); wordIsPointer(s, k) {
-			bmSet(unloggedBits, (ent.addr-heapBase)>>3)
-		}
+		bmSet(unloggedBits, (ent.addr-heapBase)>>3)
 	}
 }
 
