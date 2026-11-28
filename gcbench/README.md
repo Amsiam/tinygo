@@ -224,3 +224,51 @@ per program run): the RC log and decrement phases take 76 + 55 ms on bintrees, 1
 data (mapcache, 96 ms) still visits every live object. One attempted fix, testing
 the value of a word before looking at its layout, changed none of these phases
 (measured, then reverted), so the cost of those phases is not the layout lookup.
+
+## After lazy sweeping (step 4.6)
+
+`-gc=lxr` now leaves the sweep of a count-only collection to the allocator (see
+`../../DESIGN.md` section 13 and `../../PROGRESS.md`, step 4.6). Same method, 10 runs,
+one session; full tables in `results/eval46-summary.md`, raw data in
+`results/eval46-raw.csv`. The immix column is re-measured in this session, so compare
+within the table.
+
+Runtime (ms):
+
+| benchmark | immix | lxr, block sweep (4.5) | lxr, lazy sweep |
+|---|---|---|---|
+| bintrees | 1130 ± 19 | 977 ± 9 | **778 ± 8** |
+| mapcache | 1023 ± 45 | 1400 ± 63 | 1409 ± 45 |
+| jsonloop | 944 ± 15 | 1162 ± 13 | 1101 ± 16 |
+| prodcons | 1233 ± 23 | 1657 ± 31 | 1540 ± 27 |
+
+p99 observed pause (us):
+
+| benchmark | immix | lxr, block sweep (4.5) | lxr, lazy sweep |
+|---|---|---|---|
+| bintrees | 15583 ± 441 | 16867 ± 288 | **11049 ± 730** |
+| mapcache | 5065 ± 138 | 10104 ± 295 | 7923 ± 288 |
+| jsonloop | 1371 ± 117 | 74 ± 2 | **74 ± 5** |
+| prodcons | 1229 ± 113 | 1863 ± 174 | 1329 ± 196 |
+
+Max observed pause (us), lazy sweep against immix: bintrees 22925 against 16736,
+mapcache 18445 against 5988, jsonloop 4223 against 1878, prodcons 4401 against 2847.
+Peak RSS and the number of collections are the same as before the change (RSS 1.5 to
+8.6 MiB above immix).
+
+What lazy sweeping did, against the block sweep:
+
+* **bintrees**: runtime 977 to 778 ms, now 31% below immix (1130 ms); p99 pause 16.9 to
+  11.0 ms, now 29% below immix (15.6 ms).
+* **mapcache**: p99 10.1 to 7.9 ms; runtime unchanged (1409 against 1400 ms). It is still
+  slower than immix (1023 ms) and its p99 is still about 1.6 times immix's (5.1 ms).
+* **prodcons**: runtime 1657 to 1540 ms and p99 1863 to 1329 us, which is level with
+  immix's p99 (1229 us, spreads 113 and 196) but its runtime is still 25% above.
+* **jsonloop**: runtime 1162 to 1101 ms; p99 74 us, about 18 times lower than immix's.
+* The largest pause is still worse than immix's on every program: it is a full
+  collection, which lazy sweeping does not change.
+
+Where it stands: lxr is now clearly better than immix on bintrees (runtime and p99) and
+on jsonloop (p99), roughly level on prodcons (p99), and worse on mapcache. What remains
+in a count-only pause, from the phase profile, is the RC work: scanning log entries and
+promoting objects (the part that has to be in the pause), and dead-object processing.
