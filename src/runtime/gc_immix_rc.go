@@ -146,12 +146,16 @@ func rcInc(s uintptr) {
 		rcPromoted++
 		if _, known := layoutOf(s); !known && !bmGet(noscanBits, s) {
 			rcPut(rcTable, s, rcSticky) // unknown layout: sticky
+			rcStickyNew++
 		} else {
 			rcPut(rcTable, s, 1)
 		}
 		rcPush(promoteQ, &promoteN, s)
 	case c < rcSticky:
 		rcPut(rcTable, s, c+1)
+		if c+1 == rcSticky {
+			rcStickyNew++
+		}
 	}
 }
 
@@ -415,9 +419,9 @@ func rcLogDecrement(from, to uintptr) {
 //
 //   - full: the stop-the-world trace of steps 1 to 4.2, followed by an RC epoch
 //     that is checked against the marks. It runs for runtime.GC(), when a
-//     count-only collection left too little room, and every rcBackupEvery
-//     collections. It is the "backup trace" of the LXR paper (section 3.4); the
-//     trigger is a placeholder until step 4.3c.
+//     count-only collection left too little room, and when rcChooseKind sees
+//     retained bytes or saturated counts piling up. It is the "backup trace" of
+//     the LXR paper (section 3.4).
 //   - count-only: roots are scanned (and only recorded), the RC epoch runs, and
 //     the sweep keeps exactly the objects with a count above 0, plus pinned ones.
 //     Young objects nothing promoted are dead (LXR: "implicitly dead").
@@ -434,25 +438,61 @@ func rcLogDecrement(from, to uintptr) {
 // are not used for the sweep; they are only there so the verifier can check that
 // no marked object has a count of 0, which would be a live object freed by mistake.
 
-const rcBackupEvery = 8
+// When a full collection is due (the policy of step 4.3c). Counts cannot free
+// cycles or objects whose count saturated, so such garbage piles up as retained
+// bytes. Two signals say that tracing would now pay off, and neither needs a
+// trace to be read:
+//
+//   - growth: the bytes that survived the last collection are well above what the
+//     last full collection left (by half, and at least rcGrowthMin). Garbage
+//     that counts cannot free shows up here. Live data that really grows triggers
+//     it too, but then the baseline moves up with it, so the trace count stays
+//     logarithmic in the growth (the same shape as Go's heap goal).
+//   - saturation: enough objects reached the sticky count since the last full
+//     collection (more than a sixteenth of the live objects, and at least
+//     rcStickyMin). Each one is garbage-in-waiting that only a trace can free.
+//
+// Explicit runtime.GC() and a failed allocation force a full collection as well.
+const (
+	rcGrowthMin = 1 << 20
+	rcStickyMin = 1024
+)
 
 var (
-	rcByCounts  bool // this collection frees by counts
-	rcTraceOff  bool // ... and does not trace at all
-	rcSinceFull uint
+	rcByCounts   bool   // this collection frees by counts
+	rcTraceOff   bool   // ... and does not trace at all
+	rcLastFull   uint64 // bytes live after the last full collection
+	rcStickyNew  uint64 // objects whose count saturated since the last full collection
+	rcWhy        string // why the current collection is full (statistics)
+	rcFullsTotal uint64
 )
 
 // rcChooseKind decides the kind of the collection that is about to run.
 func rcChooseKind() {
-	full := gcForceFull || rcSinceFull+1 >= rcBackupEvery
-	gcForceFull = false
-	if full {
-		rcSinceFull = 0
-	} else {
-		rcSinceFull++
+	why := ""
+	switch {
+	case gcForceFull:
+		why = "forced"
+	case liveBytes > rcLastFull+max(rcLastFull/2, rcGrowthMin):
+		why = "growth"
+	case rcStickyNew > rcStickyMin && rcStickyNew*16 > liveObjects:
+		why = "sticky"
 	}
-	rcByCounts = !full
+	gcForceFull = false
+	rcWhy = why
+	rcByCounts = why == ""
 	rcTraceOff = rcByCounts && !gcVerify
+	if !rcByCounts {
+		rcFullsTotal++
+	}
+}
+
+// rcAfterSweep runs at the end of every collection, after the sweep.
+func rcAfterSweep() {
+	if !rcByCounts {
+		rcLastFull = liveBytes
+		rcStickyNew = 0
+	}
 }
 
 // rcFinalizerRoots records the objects of registered and pending finalizers as

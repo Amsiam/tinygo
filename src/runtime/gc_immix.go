@@ -784,12 +784,13 @@ func runGC() (freeBytes uintptr) {
 	freeBytes = sweep()
 	recycleCursor, freeCursor = 0, 0
 	gcNumGC++
+	rcAfterSweep()
 
 	if gcVerify {
 		verifyHeap()
 	}
 	if gcStats {
-		print("gc: n=", gcNumGC, " full=", !rcByCounts, " live=", uint(liveBytes), " objects=", uint(liveObjects),
+		print("gc: n=", gcNumGC, " full=", !rcByCounts, " why=", rcWhy, " live=", uint(liveBytes), " objects=", uint(liveObjects),
 			" free=", uint(freeBytes), " heap=", uint(heapBlocks<<blockShift), "\n")
 	}
 	if gcBarrier {

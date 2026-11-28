@@ -20,7 +20,11 @@ func scanPrecise(s, e uintptr) {}
 
 func rcPointerWord(s, k uintptr) bool { return true }
 
-func rcChooseKind()     {}
+func rcChooseKind() {}
+func rcAfterSweep() {}
+
+const rcWhy = ""
+
 func rcFinalizerRoots() {}
 
 func sweepLive(s uintptr) bool { return bmGet(markBits, s) || bmGet(pinBits, s) }
