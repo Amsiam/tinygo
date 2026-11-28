@@ -333,6 +333,12 @@ var stackScanLock PMutex
 
 //export tinygo_task_gc_pause
 func tingyo_task_gc_pause(sig int32) {
+	// Inside the write barrier's slow path the stop waits until the thread leaves
+	// it and then stops itself (see EnterNoStop).
+	if gcDeferStop() {
+		return
+	}
+
 	// Write the entrty stack pointer to the state.
 	Current().state.stackBottom = uintptr(stacksave())
 

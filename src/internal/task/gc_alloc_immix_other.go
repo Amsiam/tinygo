@@ -11,5 +11,5 @@ func ForEachGCAllocStopped(f func(*GCAlloc)) {}
 func ForEachGCAlloc(f func(*GCAlloc)) {}
 
 // No other thread can stop this one.
-func BlockGCSignal()   {}
-func UnblockGCSignal() {}
+func EnterNoStop() *GCAlloc  { return nil }
+func LeaveNoStop(a *GCAlloc) {}

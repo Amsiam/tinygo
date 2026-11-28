@@ -102,14 +102,14 @@ func barrierLogWord(i uintptr) {
 	old := *(*uintptr)(unsafe.Pointer(addr))
 	// From the claim (clearing the bit) to the append the thread must not be
 	// stopped: a pause in between would leave a field marked as logged with no
-	// entry in the log, and the pending-range pre-log cannot repair that. The
-	// signal that stops threads is blocked for these few instructions.
-	task.BlockGCSignal()
+	// entry in the log, and the pending-range pre-log cannot repair that. A stop
+	// request that arrives in these few instructions is served right after them.
+	ta := task.EnterNoStop()
 	// Clearing the bit atomically makes exactly one thread the logger.
 	if atomic.AndUint64(bmWord(unloggedBits, i), ^mask)&mask != 0 {
 		barrierAppend(addr, old)
 	}
-	task.UnblockGCSignal()
+	task.LeaveNoStop(ta)
 }
 
 // barrierAppend adds an entry to the log.

@@ -2,6 +2,8 @@
 
 package task
 
+import "runtime/volatile"
+
 type gcData struct {
 	alloc GCAlloc
 }
@@ -37,14 +39,46 @@ func ForEachGCAlloc(f func(*GCAlloc)) {
 	activeTaskLock.Unlock()
 }
 
-//export tinygo_task_block_gc_signal
-func tinygo_task_block_gc_signal()
+// EnterNoStop marks the calling thread as not stoppable until LeaveNoStop. The
+// write barrier brackets the few instructions between claiming a field and
+// logging it with this pair: a thread stopped in between would leave a field
+// marked as logged without an entry in the log (DESIGN.md section 3).
+//
+// A stop request that arrives meanwhile is delayed, not lost: the stop handler
+// records it in Deferred and returns, and LeaveNoStop stops the thread. Both
+// run on the same thread, so plain (volatile) accesses are enough; there is no
+// system call on the common path. The first version blocked the signal with
+// pthread_sigmask, which cost two system calls per logged store and made
+// mapcache 2.6 times slower (PROGRESS.md, step 4.3b).
+func EnterNoStop() *GCAlloc {
+	a := CurrentGCAlloc()
+	if a != nil {
+		volatile.StoreUint32(&a.NoStop, 1)
+	}
+	return a
+}
 
-//export tinygo_task_unblock_gc_signal
-func tinygo_task_unblock_gc_signal()
+// LeaveNoStop ends the section begun by EnterNoStop (a is its result).
+func LeaveNoStop(a *GCAlloc) {
+	if a == nil {
+		return
+	}
+	volatile.StoreUint32(&a.NoStop, 0)
+	if volatile.LoadUint32(&a.Deferred) != 0 {
+		volatile.StoreUint32(&a.Deferred, 0)
+		// Serve the stop request that arrived inside the section: send the stop
+		// signal to this thread. It is delivered before the call returns.
+		tinygo_task_send_gc_signal(Current().state.thread)
+	}
+}
 
-// BlockGCSignal keeps the collector from stopping the calling thread until
-// UnblockGCSignal. The stop is delayed, not lost.
-func BlockGCSignal() { tinygo_task_block_gc_signal() }
-
-func UnblockGCSignal() { tinygo_task_unblock_gc_signal() }
+// gcDeferStop is called first by the stop handler. It reports that the thread is
+// inside a no-stop section and that the handler must return without stopping.
+func gcDeferStop() bool {
+	a := CurrentGCAlloc()
+	if a != nil && volatile.LoadUint32(&a.NoStop) != 0 {
+		volatile.StoreUint32(&a.Deferred, 1)
+		return true
+	}
+	return false
+}

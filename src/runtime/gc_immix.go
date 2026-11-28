@@ -113,6 +113,10 @@ var (
 	stressCounter uint64
 
 	gcLock task.PMutex
+
+	// gcForceFull makes the next collection a full one (a trace) even when the
+	// reference counts could reclaim on their own (gcrc builds only; runGC clears it).
+	gcForceFull bool
 )
 
 // ---------------------------------------------------------------------------
@@ -438,7 +442,7 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 	}
 
 	var addr uintptr
-	ranGC := false
+	ranGC, ranFull := false, false
 	for {
 		if rounded <= maxSmallSize {
 			addr = allocSmall(a, rounded)
@@ -452,6 +456,14 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 			freeBytes := runGC()
 			ranGC = true
 			growAfterGC(freeBytes)
+			continue
+		}
+		if gcRC && !ranFull {
+			// The counts alone did not free enough (cycles, saturated counts):
+			// trace before asking the OS for more memory.
+			ranFull = true
+			gcForceFull = true
+			growAfterGC(runGC())
 			continue
 		}
 		if growHeap() {
@@ -584,6 +596,9 @@ func markRoot(addr, root uintptr) {
 		// scans pass a heap address, the finalizer pass passes 0.
 		rcRecordRoot(s)
 	}
+	if rcTraceOff {
+		return // a count-only collection: the counts decide what is live
+	}
 	if bmGet(markBits, s) {
 		return
 	}
@@ -683,6 +698,7 @@ func markLiveStack(sp uintptr) { runtimeFatal("gc: goroutine stacks are not supp
 // GC performs a garbage collection cycle.
 func GC() {
 	gcLock.Lock()
+	gcForceFull = true // an explicit request gets a full collection (finalizers, cycles)
 	runGC()
 	gcLock.Unlock()
 
@@ -727,10 +743,16 @@ func runGC() (freeBytes uintptr) {
 	ovfPtr, ovfLimit = 0, 0
 	memzero(lineMarks, heapBlocks*linesPerBlock)
 
+	// A full collection traces; a count-only one (gcrc builds) lets the counts
+	// decide. Debug builds trace in both, to check the counts against the marks.
+	rcChooseKind()
+
 	gcMarkReachable() // stops the world, marks stacks and globals
-	drainMarkStack()
-	if gcVerify {
-		verifyMarked()
+	if !rcTraceOff {
+		drainMarkStack()
+		if gcVerify {
+			verifyMarked()
+		}
 	}
 	// Barrier coverage checker: the bits and the shadow describe the epoch that
 	// is ending. It must run before the RC epoch, which sets bits of its own for
@@ -739,14 +761,20 @@ func runGC() (freeBytes uintptr) {
 		barrierCheck()
 	}
 	if gcRC {
+		if rcByCounts {
+			rcFinalizerRoots()
+		}
 		rcEpoch()
 	}
 
 	// Queue finalizers of unreachable objects and resurrect those objects (and
 	// everything they reference) for this cycle. World is stopped, gcLock held.
-	scanFinalizers()
-	if gcRC {
-		rcAfterFinalizers()
+	// A count-only collection leaves finalizers to the next full one.
+	if !rcByCounts {
+		scanFinalizers()
+		if gcRC {
+			rcAfterFinalizers()
+		}
 	}
 
 	// Per-thread allocators: fold statistics and reserve current holes.
@@ -761,7 +789,7 @@ func runGC() (freeBytes uintptr) {
 		verifyHeap()
 	}
 	if gcStats {
-		print("gc: n=", gcNumGC, " live=", uint(liveBytes), " objects=", uint(liveObjects),
+		print("gc: n=", gcNumGC, " full=", !rcByCounts, " live=", uint(liveBytes), " objects=", uint(liveObjects),
 			" free=", uint(freeBytes), " heap=", uint(heapBlocks<<blockShift), "\n")
 	}
 	if gcBarrier {
@@ -808,7 +836,7 @@ func sweep() (freeBytes uintptr) {
 			for b+n < heapBlocks && blockStateOf(b+n) == blockLargeTail {
 				n++
 			}
-			if bmGet(markBits, s) || bmGet(pinBits, s) {
+			if sweepLive(s) {
 				bmClear(markBits, s)
 				liveBytes += uint64(e-s+1) << granuleShift
 				liveObjects++
@@ -849,7 +877,7 @@ func sweepBlock(b uintptr) uintptr {
 		if !ok {
 			runtimeFatal("gc: object without end bit")
 		}
-		if bmGet(markBits, s) || bmGet(pinBits, s) {
+		if sweepLive(s) {
 			bmClear(markBits, s)
 			liveBytes += uint64(e-s+1) << granuleShift
 			liveObjects++

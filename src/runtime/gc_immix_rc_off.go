@@ -6,6 +6,9 @@ package runtime
 
 const gcRC = false
 
+// No count-only collections: every collection traces.
+const rcByCounts, rcTraceOff = false, false
+
 func initRC()                {}
 func rcRecordRoot(s uintptr) {}
 func rcEpoch()               {}
@@ -16,3 +19,8 @@ func rcNotePrelog() {}
 func scanPrecise(s, e uintptr) {}
 
 func rcPointerWord(s, k uintptr) bool { return true }
+
+func rcChooseKind()     {}
+func rcFinalizerRoots() {}
+
+func sweepLive(s uintptr) bool { return bmGet(markBits, s) || bmGet(pinBits, s) }

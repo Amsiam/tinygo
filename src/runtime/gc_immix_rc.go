@@ -407,3 +407,74 @@ func rcLogDecrement(from, to uintptr) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Count-only collections (step 4.3b).
+//
+// Two kinds of collection exist in a gcrc build:
+//
+//   - full: the stop-the-world trace of steps 1 to 4.2, followed by an RC epoch
+//     that is checked against the marks. It runs for runtime.GC(), when a
+//     count-only collection left too little room, and every rcBackupEvery
+//     collections. It is the "backup trace" of the LXR paper (section 3.4); the
+//     trigger is a placeholder until step 4.3c.
+//   - count-only: roots are scanned (and only recorded), the RC epoch runs, and
+//     the sweep keeps exactly the objects with a count above 0, plus pinned ones.
+//     Young objects nothing promoted are dead (LXR: "implicitly dead").
+//
+// Garbage the counts cannot see (cycles, objects at the sticky count) survives
+// count-only collections and is reclaimed by the next full one.
+//
+// Finalizers need the trace, so a count-only collection does not run them. It
+// treats every registered or pending finalizer object as a root instead
+// (DESIGN.md D3), which keeps the object and everything it points to alive until
+// a full collection finds it unreachable.
+//
+// Debug builds (gcdebug) still trace during a count-only collection. The marks
+// are not used for the sweep; they are only there so the verifier can check that
+// no marked object has a count of 0, which would be a live object freed by mistake.
+
+const rcBackupEvery = 8
+
+var (
+	rcByCounts  bool // this collection frees by counts
+	rcTraceOff  bool // ... and does not trace at all
+	rcSinceFull uint
+)
+
+// rcChooseKind decides the kind of the collection that is about to run.
+func rcChooseKind() {
+	full := gcForceFull || rcSinceFull+1 >= rcBackupEvery
+	gcForceFull = false
+	if full {
+		rcSinceFull = 0
+	} else {
+		rcSinceFull++
+	}
+	rcByCounts = !full
+	rcTraceOff = rcByCounts && !gcVerify
+}
+
+// rcFinalizerRoots records the objects of registered and pending finalizers as
+// roots of this epoch. Their addresses are stored complemented, so no scan sees
+// them.
+func rcFinalizerRoots() {
+	for _, list := range [...]*finalizerEntry{finalizers, finalizerPending} {
+		for n := list; n != nil; n = n.next {
+			if s, ok := findObject(decodeFinalizerPtr(n.obj)); ok {
+				rcRecordRoot(s)
+			}
+		}
+	}
+}
+
+// sweepLive reports whether the object at granule s survives the sweep.
+func sweepLive(s uintptr) bool {
+	if bmGet(pinBits, s) {
+		return true
+	}
+	if rcByCounts {
+		return rcGet(rcTable, s) != 0
+	}
+	return bmGet(markBits, s)
+}

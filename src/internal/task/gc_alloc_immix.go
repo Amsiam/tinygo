@@ -25,4 +25,9 @@ type GCAlloc struct {
 	// copied from its thread-local variables when the collector stops it. See
 	// barrierPrelog in runtime/gc_immix_barrier.go.
 	PendingAddr, PendingSize uintptr
+
+	// NoStop is set while the thread is inside the write barrier's slow path. A
+	// stop request that arrives then is not served in the signal handler: it sets
+	// Deferred, and the thread stops itself when it leaves the section.
+	NoStop, Deferred uint32
 }
