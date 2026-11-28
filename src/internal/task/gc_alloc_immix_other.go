@@ -9,3 +9,7 @@ func CurrentGCAlloc() *GCAlloc { return nil }
 func ForEachGCAllocStopped(f func(*GCAlloc)) {}
 
 func ForEachGCAlloc(f func(*GCAlloc)) {}
+
+// No other thread can stop this one.
+func BlockGCSignal()   {}
+func UnblockGCSignal() {}

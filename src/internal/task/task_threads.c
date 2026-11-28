@@ -150,6 +150,24 @@ void tinygo_task_exit_thread(void) {
     pthread_exit(NULL);
 }
 
+// Block and unblock the GC pause signal on the calling thread. The runtime
+// brackets the write barrier's slow path with them, so a thread is never
+// stopped between claiming a field and logging it (DESIGN.md section 3). A
+// signal sent meanwhile stays pending and is delivered at the unblock.
+void tinygo_task_block_gc_signal(void) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, taskPauseSignal);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+}
+
+void tinygo_task_unblock_gc_signal(void) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, taskPauseSignal);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+}
+
 // Send a signal to cause the task to pause for the GC mark phase.
 void tinygo_task_send_gc_signal(pthread_t thread) {
     pthread_kill(thread, taskPauseSignal);

@@ -219,6 +219,7 @@ func initHeap() {
 	markQueue = reserve(markStackEntries * 8)
 	if gcBarrier {
 		initBarrier()
+		initRC()
 	}
 }
 
@@ -575,7 +576,15 @@ func findObject(root uintptr) (uintptr, bool) {
 // markRoot marks the object root points into, if any.
 func markRoot(addr, root uintptr) {
 	s, ok := findObject(root)
-	if !ok || bmGet(markBits, s) {
+	if !ok {
+		return
+	}
+	if gcRC && addr != 0 && !isOnHeap(addr) {
+		// The slot is outside the heap (a stack or a global): a root hit. Heap
+		// scans pass a heap address, the finalizer pass passes 0.
+		rcRecordRoot(s)
+	}
+	if bmGet(markBits, s) {
 		return
 	}
 	bmSet(markBits, s)
@@ -614,6 +623,12 @@ func scanObject(s uintptr) {
 	e, ok := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
 	if !ok {
 		runtimeFatal("gc: object without end bit")
+	}
+	if gcRC {
+		// Reference counting only sees the pointer fields of the layout, so the
+		// trace must agree with it about what is reachable.
+		scanPrecise(s, e)
+		return
 	}
 	scanConservative(heapBase+s<<granuleShift, (e-s+1)<<granuleShift)
 }
@@ -717,15 +732,21 @@ func runGC() (freeBytes uintptr) {
 	if gcVerify {
 		verifyMarked()
 	}
+	// Barrier coverage checker: the bits and the shadow describe the epoch that
+	// is ending. It must run before the RC epoch, which sets bits of its own for
+	// the objects it promotes.
+	if gcBarrier && gcCheck {
+		barrierCheck()
+	}
+	if gcRC {
+		rcEpoch()
+	}
 
 	// Queue finalizers of unreachable objects and resurrect those objects (and
 	// everything they reference) for this cycle. World is stopped, gcLock held.
 	scanFinalizers()
-
-	// Barrier coverage checker: bits and shadow still describe the epoch that
-	// is ending (the sweep below resets them).
-	if gcBarrier && gcCheck {
-		barrierCheck()
+	if gcRC {
+		rcAfterFinalizers()
 	}
 
 	// Per-thread allocators: fold statistics and reserve current holes.
@@ -895,6 +916,9 @@ func verifyMarked() {
 			}
 			e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
 			for a := heapBase + s<<granuleShift; a < heapBase+(e+1)<<granuleShift; a += unsafe.Sizeof(a) {
+				if gcRC && !rcPointerWord(s, (a-(heapBase+s<<granuleShift))/unsafe.Sizeof(a)) {
+					continue // the trace skips integer words under reference counting
+				}
 				t, ok := findObject(*(*uintptr)(unsafe.Pointer(a)))
 				if ok && !bmGet(markBits, t) && !bmGet(pinBits, t) {
 					println("gc verify: marked object at", heapBase+s<<granuleShift, "points to unmarked object at", heapBase+t<<granuleShift, "via slot", a)

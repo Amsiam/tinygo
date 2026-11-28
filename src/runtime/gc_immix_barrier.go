@@ -100,11 +100,16 @@ func barrierLogWord(i uintptr) {
 	// first, the value cannot have changed yet: every store to this field is
 	// preceded by a barrier that, if the bit is still set, also reads it first.
 	old := *(*uintptr)(unsafe.Pointer(addr))
+	// From the claim (clearing the bit) to the append the thread must not be
+	// stopped: a pause in between would leave a field marked as logged with no
+	// entry in the log, and the pending-range pre-log cannot repair that. The
+	// signal that stops threads is blocked for these few instructions.
+	task.BlockGCSignal()
 	// Clearing the bit atomically makes exactly one thread the logger.
-	if atomic.AndUint64(bmWord(unloggedBits, i), ^mask)&mask == 0 {
-		return
+	if atomic.AndUint64(bmWord(unloggedBits, i), ^mask)&mask != 0 {
+		barrierAppend(addr, old)
 	}
-	barrierAppend(addr, old)
+	task.UnblockGCSignal()
 }
 
 // barrierAppend adds an entry to the log.
@@ -333,6 +338,7 @@ func barrierPrelogThread(a *task.GCAlloc) {
 		i := (w - heapBase) >> 3
 		if bmGet(unloggedBits, i) {
 			bmClear(unloggedBits, i)
+			rcNotePrelog()
 			barrierAppend(w, *(*uintptr)(unsafe.Pointer(w)))
 		}
 	}

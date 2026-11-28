@@ -1,0 +1,355 @@
+//go:build gc.immix && gcbarrier && gcrc
+
+package runtime
+
+// Reference counts for the Immix heap (milestone M4, step 4.2; DESIGN.md
+// sections 4 to 6). Build tag: gcrc (needs gcbarrier).
+//
+// References: Zhao, Blackburn, McKinley, "Low-Latency, High-Throughput Garbage
+// Collection" (LXR), PLDI 2022, sections 3.1 to 3.3 (coalescing, deferred
+// reference counting; implicitly dead young objects); Shahriyar, Blackburn,
+// Yang, McKinley, "Taking Off the Gloves with Reference Counting Immix",
+// OOPSLA 2013.
+//
+// In this step the counts are built and verified but not yet used to free
+// anything: the stop-the-world trace stays the reclaimer. Each collection
+// pause runs one RC epoch between marking and sweeping:
+//
+//  1. increments: every object a root scan hit (once per object), then the
+//     current value of every field in the barrier log. An object whose count
+//     goes 0 to 1 is promoted: it increments everything its layout says it
+//     points to. Young objects are never logged, so this is the only place
+//     their fields get counted.
+//  2. decrements: the roots of the previous epoch (deferral), then the old value
+//     of every logged field. An object whose count reaches 0 is dead and
+//     decrements everything it points to.
+//  3. verification (-tags=gcverify): the counts are recomputed from the heap and
+//     compared with the table (rcVerify).
+//  4. after finalizers (rcAfterFinalizers): objects the trace is about to free
+//     give back the references they held; objects the finalizer pass resurrected
+//     get a sticky count (DESIGN.md D3).
+//
+// A count is two bits and sticky at 3: it is never decremented once it reached 3.
+// Objects with an unknown layout count as sticky, and so do resurrected ones.
+//
+// The counted state after an epoch is: count(o) = number of distinct-root hits
+// of o in this epoch + number of pointer fields, in objects with a nonzero
+// count, that point into o. Stuck counts (3) are exempt from the comparison.
+//
+// Known deviation from DESIGN.md section 3: when the pause pre-logs a pending
+// store that had already happened, the value the store replaced is never
+// decremented. That is an over-count (safe: it only delays reclamation), so
+// the verifier reports over-counts as statistics once a pre-log happened, and
+// treats under-counts as fatal always.
+
+import "unsafe"
+
+const gcRC = true
+
+const rcQueueEntries = 4 << 20
+
+const (
+	rcOpInc     = iota // increment every referent
+	rcOpDec            // decrement every referent
+	rcOpComp           // add every referent to the verifier's table
+	rcOpDecLive        // decrement the referents that were marked
+)
+
+var (
+	rcTable    unsafe.Pointer // 2 bits per granule
+	rcCheckTab unsafe.Pointer // the verifier's recomputation
+	rootBits   unsafe.Pointer // one bit per granule: hit by a root scan this epoch
+	rootCur    unsafe.Pointer // []uintptr, granules hit by root scans in this epoch
+	rootPrev   unsafe.Pointer // the same for the previous epoch
+	promoteQ   unsafe.Pointer // []uintptr, objects promoted and not yet scanned
+	deadQ      unsafe.Pointer // []uintptr, objects that died and are not yet scanned
+	rootCurN   uintptr
+	rootPrevN  uintptr
+	promoteN   uintptr
+	deadN      uintptr
+
+	rcLenient    bool // a pre-log happened: over-counts are expected
+	rcOverCounts uint64
+	rcLogDone    uintptr // log entries below this index were processed by rcEpoch
+	rcPromoted   uint64
+	rcDied       uint64
+	rcUnderflow  uint64 // decrements of an object whose count was already 0
+)
+
+func initRC() {
+	bytes := maxBlocks * granulesPerBlock / 4
+	rcTable = reserve(bytes)
+	rcCheckTab = reserve(bytes)
+	rootBits = reserve((maxBlocks*granulesPerBlock + 63) / 64 * 8)
+	rootCur = reserve(rcQueueEntries * 8)
+	rootPrev = reserve(rcQueueEntries * 8)
+	promoteQ = reserve(rcQueueEntries * 8)
+	deadQ = reserve(rcQueueEntries * 8)
+}
+
+func rcGet(tab unsafe.Pointer, s uintptr) uint64 {
+	return *(*uint64)(unsafe.Add(tab, (s>>5)*8)) >> ((s & 31) * 2) & 3
+}
+
+func rcPut(tab unsafe.Pointer, s uintptr, v uint64) {
+	w := (*uint64)(unsafe.Add(tab, (s>>5)*8))
+	sh := (s & 31) * 2
+	*w = *w&^(3<<sh) | v<<sh
+}
+
+func rcPush(q unsafe.Pointer, n *uintptr, v uintptr) {
+	if *n == rcQueueEntries {
+		runtimeFatal("gc: reference counting queue overflow")
+	}
+	*(*uintptr)(unsafe.Add(q, *n*8)) = v
+	*n++
+}
+
+// rcRecordRoot remembers that a root scan hit the object at granule s. Called
+// by markRoot; each object is recorded once per epoch.
+func rcRecordRoot(s uintptr) {
+	if !bmGet(rootBits, s) {
+		bmSet(rootBits, s)
+		rcPush(rootCur, &rootCurN, s)
+	}
+}
+
+func rcInc(s uintptr) {
+	switch c := rcGet(rcTable, s); {
+	case c == 0:
+		rcPromoted++
+		if _, known := layoutOf(s); !known && !bmGet(noscanBits, s) {
+			rcPut(rcTable, s, 3) // unknown layout: sticky
+		} else {
+			rcPut(rcTable, s, 1)
+		}
+		rcPush(promoteQ, &promoteN, s)
+	case c < 3:
+		rcPut(rcTable, s, c+1)
+	}
+}
+
+func rcDec(s uintptr) {
+	switch c := rcGet(rcTable, s); {
+	case c == 3:
+	case c == 0:
+		rcUnderflow++
+	default:
+		rcPut(rcTable, s, c-1)
+		if c == 1 {
+			rcDied++
+			rcPush(deadQ, &deadN, s)
+		}
+	}
+}
+
+// rcScanFields applies op to every object the pointer fields of the object at
+// granule s refer to.
+func rcScanFields(s uintptr, op int) {
+	if bmGet(noscanBits, s) {
+		return
+	}
+	e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+	base := heapBase + s<<granuleShift
+	n := (e + 1 - s) * 2
+	for k := uintptr(0); k < n; k++ {
+		if !wordIsPointer(s, k) {
+			continue
+		}
+		t, ok := findObject(*(*uintptr)(unsafe.Pointer(base + k*8)))
+		if !ok {
+			continue
+		}
+		switch op {
+		case rcOpInc:
+			rcInc(t)
+		case rcOpDec:
+			rcDec(t)
+		case rcOpComp:
+			if c := rcGet(rcCheckTab, t); c < 3 {
+				rcPut(rcCheckTab, t, c+1)
+			}
+		case rcOpDecLive:
+			if bmGet(markBits, t) {
+				rcDec(t)
+			}
+		}
+	}
+}
+
+func rcDrainPromote() {
+	for promoteN != 0 {
+		promoteN--
+		s := *(*uintptr)(unsafe.Add(promoteQ, promoteN*8))
+		// From now on stores to this object must be logged. The sweep would set
+		// the bits too, but the finalizer pass writes pointers into objects that
+		// were promoted a moment ago, between this epoch and the sweep.
+		e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+		barrierObjectLive(s, e)
+		rcScanFields(s, rcOpInc)
+	}
+}
+
+func rcDrainDead() {
+	for deadN != 0 {
+		deadN--
+		rcScanFields(*(*uintptr)(unsafe.Add(deadQ, deadN*8)), rcOpDec)
+	}
+}
+
+// rcEpoch runs after marking, world stopped. See the header comment.
+func rcEpoch() {
+	for i := uintptr(0); i < rootCurN; i++ {
+		s := *(*uintptr)(unsafe.Add(rootCur, i*8))
+		bmClear(rootBits, s)
+		rcInc(s)
+	}
+	rcLogDone = rcLogProcess(0)
+
+	for i := uintptr(0); i < rootPrevN; i++ {
+		rcDec(*(*uintptr)(unsafe.Add(rootPrev, i*8)))
+	}
+	rcLogDecrement(0, rcLogDone)
+	rcDrainDead()
+
+	if gcVerify {
+		rcVerify()
+	}
+	// This epoch's roots are decremented in the next one.
+	rootPrev, rootCur = rootCur, rootPrev
+	rootPrevN, rootCurN = rootCurN, 0
+}
+
+// rcAfterFinalizers runs after the finalizer pass, before the sweep.
+func rcAfterFinalizers() {
+	last := heapBlocks*granulesPerBlock - 1
+	// The finalizer pass stores pointers into the finalizer lists, with the
+	// barrier. Those entries came after the ones rcEpoch consumed and the log is
+	// emptied at the end of this pause, so count them now.
+	late := rcLogDone
+	rcLogDone = rcLogProcess(late)
+	rcLogDecrement(late, rcLogDone)
+	rcDrainDead()
+	// Objects the sweep will free give back the references they hold, so the
+	// counts of the objects that survive stay exact.
+	for s, ok := bmNext(startBits, 0, last); ok; s, ok = bmNext(startBits, s+1, last) {
+		if !bmGet(markBits, s) && rcGet(rcTable, s) != 0 {
+			rcScanFields(s, rcOpDecLive)
+			rcPut(rcTable, s, 0)
+		}
+		if s == last {
+			break
+		}
+	}
+	rcDrainDead()
+	// A marked object with no count was resurrected for a finalizer (or lost its
+	// count above): count it as sticky, with its referents incremented.
+	for s, ok := bmNext(startBits, 0, last); ok; s, ok = bmNext(startBits, s+1, last) {
+		if bmGet(markBits, s) && rcGet(rcTable, s) == 0 {
+			rcPut(rcTable, s, 3)
+			rcScanFields(s, rcOpInc)
+			rcDrainPromote()
+		}
+		if s == last {
+			break
+		}
+	}
+}
+
+// rcVerify recomputes the counts from the heap and compares them with the table.
+func rcVerify() {
+	memzero(rcCheckTab, maxBlocks*granulesPerBlock/4)
+	last := heapBlocks*granulesPerBlock - 1
+	for i := uintptr(0); i < rootCurN; i++ {
+		s := *(*uintptr)(unsafe.Add(rootCur, i*8))
+		if c := rcGet(rcCheckTab, s); c < 3 {
+			rcPut(rcCheckTab, s, c+1)
+		}
+	}
+	for s, ok := bmNext(startBits, 0, last); ok; s, ok = bmNext(startBits, s+1, last) {
+		if rcGet(rcTable, s) != 0 {
+			rcScanFields(s, rcOpComp)
+		}
+		if s == last {
+			break
+		}
+	}
+	bad := 0
+	for s, ok := bmNext(startBits, 0, last); ok; s, ok = bmNext(startBits, s+1, last) {
+		stored, comp := rcGet(rcTable, s), rcGet(rcCheckTab, s)
+		msg := ""
+		switch {
+		case bmGet(markBits, s) && stored == 0:
+			msg = "reachable object has count 0"
+		case stored < 3 && stored < comp:
+			msg = "count lower than references"
+		case stored < 3 && stored > comp:
+			rcOverCounts++
+			if !rcLenient {
+				msg = "count higher than references"
+			}
+		}
+		if msg != "" {
+			bad++
+			if bad <= 16 {
+				println("gc rc verify:", msg, ": object", heapBase+s<<granuleShift, "stored", uint(stored), "recomputed", uint(comp),
+					"marked", bmGet(markBits, s), "layout id", uint(*(*uint16)(unsafe.Add(layoutIDs, s*2))))
+			}
+		}
+		if s == last {
+			break
+		}
+	}
+	if rcUnderflow != 0 {
+		println("gc rc verify: decrements of objects with count 0:", uint(rcUnderflow))
+		bad++
+	}
+	if gcStats {
+		println("gc rc: promoted", uint(rcPromoted), "died", uint(rcDied), "over-counts", uint(rcOverCounts), "roots", uint(rootCurN))
+	}
+	if bad != 0 {
+		runtimeFatal("gc: reference count verification failed")
+	}
+}
+
+// rcNotePrelog is called when the pause pre-logs a pending store (see the
+// header comment about over-counts).
+func rcNotePrelog() { rcLenient = true }
+
+// scanPrecise marks what the pointer fields of the object at granules [s, e]
+// point to. Words the layout calls integers are not looked at.
+func scanPrecise(s, e uintptr) {
+	base := heapBase + s<<granuleShift
+	for k := uintptr(0); k < (e+1-s)*2; k++ {
+		if wordIsPointer(s, k) {
+			markRoot(0, *(*uintptr)(unsafe.Pointer(base + k*8)))
+		}
+	}
+}
+
+// rcPointerWord reports whether word k of the object at granule s is a pointer.
+func rcPointerWord(s, k uintptr) bool { return wordIsPointer(s, k) }
+
+// rcLogProcess increments the current referent of every log entry from index
+// from on, promotes what needs it, and returns the end of the log it covered.
+func rcLogProcess(from uintptr) uintptr {
+	end := uintptr(barrierTop)
+	for i := from; i < end; i++ {
+		ent := (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
+		if t, ok := findObject(*(*uintptr)(unsafe.Pointer(ent.addr))); ok {
+			rcInc(t)
+		}
+	}
+	rcDrainPromote()
+	return end
+}
+
+// rcLogDecrement decrements the old referent of the log entries [from, to).
+func rcLogDecrement(from, to uintptr) {
+	for i := from; i < to; i++ {
+		ent := (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
+		if t, ok := findObject(ent.old); ok {
+			rcDec(t)
+		}
+	}
+}

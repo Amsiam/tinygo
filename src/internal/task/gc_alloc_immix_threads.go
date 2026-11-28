@@ -36,3 +36,15 @@ func ForEachGCAlloc(f func(*GCAlloc)) {
 	}
 	activeTaskLock.Unlock()
 }
+
+//export tinygo_task_block_gc_signal
+func tinygo_task_block_gc_signal()
+
+//export tinygo_task_unblock_gc_signal
+func tinygo_task_unblock_gc_signal()
+
+// BlockGCSignal keeps the collector from stopping the calling thread until
+// UnblockGCSignal. The stop is delayed, not lost.
+func BlockGCSignal() { tinygo_task_block_gc_signal() }
+
+func UnblockGCSignal() { tinygo_task_unblock_gc_signal() }
