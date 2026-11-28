@@ -29,12 +29,12 @@ package runtime
 //     give back the references they held; objects the finalizer pass resurrected
 //     get a sticky count (DESIGN.md D3).
 //
-// A count is two bits and sticky at 3: it is never decremented once it reached 3.
+// A count is six bits and sticky at 63: it is never decremented once it reached 63.
 // Objects with an unknown layout count as sticky, and so do resurrected ones.
 //
 // The counted state after an epoch is: count(o) = number of distinct-root hits
 // of o in this epoch + number of pointer fields, in objects with a nonzero
-// count, that point into o. Stuck counts (3) are exempt from the comparison.
+// count, that point into o. Stuck counts (rcSticky) are exempt from the comparison.
 //
 // Known deviation from DESIGN.md section 3: when the pause pre-logs a pending
 // store that had already happened, the value the store replaced is never
@@ -48,6 +48,22 @@ const gcRC = true
 
 const rcQueueEntries = 4 << 20
 
+// A count has six bits, packed ten to a 64-bit word (four bits of each word are
+// unused). rcSticky is the largest count: once reached it is never decremented
+// again. The LXR paper uses two bits, which saturated far too often here: in
+// jsonloop 85% of the garbage the counts could not free had a saturated count
+// (PROGRESS.md, step 4.3a). Six bits cost 1/10 of a byte per 16-byte granule
+// (about 5% of the heap) and make saturation a rare event.
+const (
+	rcBits    = 6
+	rcPerWord = 64 / rcBits
+	rcSticky  = 1<<rcBits - 1
+)
+
+func rcTableBytes() uintptr {
+	return (maxBlocks*granulesPerBlock + rcPerWord - 1) / rcPerWord * 8
+}
+
 const (
 	rcOpInc     = iota // increment every referent
 	rcOpDec            // decrement every referent
@@ -56,7 +72,7 @@ const (
 )
 
 var (
-	rcTable    unsafe.Pointer // 2 bits per granule
+	rcTable    unsafe.Pointer // 6 bits per granule
 	rcCheckTab unsafe.Pointer // the verifier's recomputation
 	rootBits   unsafe.Pointer // one bit per granule: hit by a root scan this epoch
 	rootCur    unsafe.Pointer // []uintptr, granules hit by root scans in this epoch
@@ -87,7 +103,7 @@ var (
 )
 
 func initRC() {
-	bytes := maxBlocks * granulesPerBlock / 4
+	bytes := rcTableBytes()
 	rcTable = reserve(bytes)
 	rcCheckTab = reserve(bytes)
 	rootBits = reserve((maxBlocks*granulesPerBlock + 63) / 64 * 8)
@@ -98,13 +114,13 @@ func initRC() {
 }
 
 func rcGet(tab unsafe.Pointer, s uintptr) uint64 {
-	return *(*uint64)(unsafe.Add(tab, (s>>5)*8)) >> ((s & 31) * 2) & 3
+	return *(*uint64)(unsafe.Add(tab, s/rcPerWord*8)) >> (s % rcPerWord * rcBits) & rcSticky
 }
 
 func rcPut(tab unsafe.Pointer, s uintptr, v uint64) {
-	w := (*uint64)(unsafe.Add(tab, (s>>5)*8))
-	sh := (s & 31) * 2
-	*w = *w&^(3<<sh) | v<<sh
+	w := (*uint64)(unsafe.Add(tab, s/rcPerWord*8))
+	sh := s % rcPerWord * rcBits
+	*w = *w&^(rcSticky<<sh) | v<<sh
 }
 
 func rcPush(q unsafe.Pointer, n *uintptr, v uintptr) {
@@ -129,19 +145,19 @@ func rcInc(s uintptr) {
 	case c == 0:
 		rcPromoted++
 		if _, known := layoutOf(s); !known && !bmGet(noscanBits, s) {
-			rcPut(rcTable, s, 3) // unknown layout: sticky
+			rcPut(rcTable, s, rcSticky) // unknown layout: sticky
 		} else {
 			rcPut(rcTable, s, 1)
 		}
 		rcPush(promoteQ, &promoteN, s)
-	case c < 3:
+	case c < rcSticky:
 		rcPut(rcTable, s, c+1)
 	}
 }
 
 func rcDec(s uintptr) {
 	switch c := rcGet(rcTable, s); {
-	case c == 3:
+	case c == rcSticky:
 	case c == 0:
 		rcUnderflow++
 	default:
@@ -176,7 +192,7 @@ func rcScanFields(s uintptr, op int) {
 		case rcOpDec:
 			rcDec(t)
 		case rcOpComp:
-			if c := rcGet(rcCheckTab, t); c < 3 {
+			if c := rcGet(rcCheckTab, t); c < rcSticky {
 				rcPut(rcCheckTab, t, c+1)
 			}
 		case rcOpDecLive:
@@ -254,10 +270,10 @@ func rcAfterFinalizers() {
 				rcKeepBytes += n
 				c := rcGet(rcTable, s)
 				switch _, known := layoutOf(s); {
-				case c == 3 && !known && !bmGet(noscanBits, s):
+				case c == rcSticky && !known && !bmGet(noscanBits, s):
 					rcKeepUnknown += n // unknown layout: counted sticky on purpose
-				case c == 3:
-					rcKeepSticky += n // three or more references: the count saturated
+				case c == rcSticky:
+					rcKeepSticky += n // sixty-three or more references: the count saturated
 				case gcVerify && c > rcGet(rcCheckTab, s):
 					rcKeepOver += n // a pre-log left the count too high
 				default:
@@ -284,7 +300,7 @@ func rcAfterFinalizers() {
 	// count above): count it as sticky, with its referents incremented.
 	for s, ok := bmNext(startBits, 0, last); ok; s, ok = bmNext(startBits, s+1, last) {
 		if bmGet(markBits, s) && rcGet(rcTable, s) == 0 {
-			rcPut(rcTable, s, 3)
+			rcPut(rcTable, s, rcSticky)
 			rcScanFields(s, rcOpInc)
 			rcDrainPromote()
 		}
@@ -296,11 +312,11 @@ func rcAfterFinalizers() {
 
 // rcVerify recomputes the counts from the heap and compares them with the table.
 func rcVerify() {
-	memzero(rcCheckTab, maxBlocks*granulesPerBlock/4)
+	memzero(rcCheckTab, rcTableBytes())
 	last := heapBlocks*granulesPerBlock - 1
 	for i := uintptr(0); i < rootCurN; i++ {
 		s := *(*uintptr)(unsafe.Add(rootCur, i*8))
-		if c := rcGet(rcCheckTab, s); c < 3 {
+		if c := rcGet(rcCheckTab, s); c < rcSticky {
 			rcPut(rcCheckTab, s, c+1)
 		}
 	}
@@ -319,9 +335,9 @@ func rcVerify() {
 		switch {
 		case bmGet(markBits, s) && stored == 0:
 			msg = "reachable object has count 0"
-		case stored < 3 && stored < comp:
+		case stored < rcSticky && stored < comp:
 			msg = "count lower than references"
-		case stored < 3 && stored > comp:
+		case stored < rcSticky && stored > comp:
 			rcOverCounts++
 			if !rcLenient {
 				msg = "count higher than references"
