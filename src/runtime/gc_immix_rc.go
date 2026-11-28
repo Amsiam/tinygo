@@ -74,6 +74,13 @@ var (
 	rcPromoted   uint64
 	rcDied       uint64
 	rcUnderflow  uint64 // decrements of an object whose count was already 0
+
+	// What the trace freed, split by what the counts said (step 4.3a). Objects the
+	// trace freed whose count was already 0 are what a count-only collector would
+	// reclaim; the rest are held back by cycles, sticky counts, over-counts, or
+	// the one-epoch deferral of root decrements.
+	rcFreeObjs, rcFreeBytes uint64
+	rcKeepObjs, rcKeepBytes uint64
 )
 
 func initRC() {
@@ -233,6 +240,16 @@ func rcAfterFinalizers() {
 	// Objects the sweep will free give back the references they hold, so the
 	// counts of the objects that survive stay exact.
 	for s, ok := bmNext(startBits, 0, last); ok; s, ok = bmNext(startBits, s+1, last) {
+		if !bmGet(markBits, s) && !bmGet(pinBits, s) {
+			e, _ := bmNext(endBits, s, last)
+			if rcGet(rcTable, s) == 0 {
+				rcFreeObjs++
+				rcFreeBytes += uint64(e-s+1) << granuleShift
+			} else {
+				rcKeepObjs++
+				rcKeepBytes += uint64(e-s+1) << granuleShift
+			}
+		}
 		if !bmGet(markBits, s) && rcGet(rcTable, s) != 0 {
 			rcScanFields(s, rcOpDecLive)
 			rcPut(rcTable, s, 0)
@@ -242,6 +259,10 @@ func rcAfterFinalizers() {
 		}
 	}
 	rcDrainDead()
+	if gcStats {
+		println("gc rc: trace freed", uint(rcFreeObjs), "objects", uint(rcFreeBytes), "bytes with count 0;",
+			uint(rcKeepObjs), "objects", uint(rcKeepBytes), "bytes with a count above 0 (cumulative)")
+	}
 	// A marked object with no count was resurrected for a finalizer (or lost its
 	// count above): count it as sticky, with its referents incremented.
 	for s, ok := bmNext(startBits, 0, last); ok; s, ok = bmNext(startBits, s+1, last) {
