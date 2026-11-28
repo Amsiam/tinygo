@@ -23,6 +23,10 @@ func rcPointerWord(s, k uintptr) bool { return true }
 func rcChooseKind()                      {}
 func sweepBlockCounts(b uintptr) uintptr { return 0 }
 func rcRearmLogged()                     {}
+func rcSweepBlock(b uintptr) uintptr     { return 0 }
+func lazySweepBlock(b uintptr)           {}
+func sweepAllStale()                     {}
+func rcStaleDead(s uintptr) bool         { return false }
 func rcAfterSweep()                      {}
 
 const rcWhy = ""

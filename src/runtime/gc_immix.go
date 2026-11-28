@@ -74,6 +74,7 @@ const (
 	blockInUse                  // currently being allocated into
 	blockLargeHead              // first block of a large object
 	blockLargeTail              // other blocks of a large object
+	blockStale                  // not swept since the last (count-only) collection; swept when the allocator reaches it
 )
 
 var (
@@ -247,6 +248,9 @@ func setHeapEnd(newHeapEnd uintptr) {
 // *cursor, and advances the cursor past it.
 func nextBlockWith(state uint8, cursor *uintptr) (uintptr, bool) {
 	for b := *cursor; b < heapBlocks; b++ {
+		if blockStateOf(b) == blockStale {
+			lazySweepBlock(b)
+		}
 		if blockStateOf(b) == state {
 			*cursor = b + 1
 			return b, true
@@ -342,6 +346,9 @@ func allocLarge(size uintptr) uintptr {
 	n := (size + blockSize - 1) >> blockShift
 	run := uintptr(0)
 	for b := uintptr(0); b < heapBlocks; b++ {
+		if blockStateOf(b) == blockStale {
+			lazySweepBlock(b)
+		}
 		if blockStateOf(b) != blockFree {
 			run = 0
 			continue
@@ -582,6 +589,9 @@ func findObject(root uintptr) (uintptr, bool) {
 	if !ok || g > e {
 		return 0, false
 	}
+	if rcStaleDead(s) {
+		return 0, false
+	}
 	return s, true
 }
 
@@ -797,7 +807,16 @@ func runGC() (freeBytes uintptr) {
 	rcAfterSweep()
 
 	if gcVerify {
-		verifyHeap()
+		// verifyHeap looks at swept blocks. After a count-only collection most are
+		// not, so every fourth one sweeps them all first; the others stay lazy, which
+		// lets the count verifier (rcVerify, which needs no sweep) and the stress
+		// tests run the allocator's lazy sweeping for real.
+		if !rcByCounts || gcNumGC%4 == 0 {
+			if rcByCounts {
+				sweepAllStale()
+			}
+			verifyHeap()
+		}
 	}
 	if gcStats {
 		print("gc: n=", gcNumGC, " full=", !rcByCounts, " why=", rcWhy, " live=", uint(liveBytes), " objects=", uint(liveObjects),
@@ -834,6 +853,10 @@ func finishThread(a *task.GCAlloc) {
 
 // sweep reclaims unmarked objects and recomputes block states from the marks.
 func sweep() (freeBytes uintptr) {
+	// A count-only collection keeps the statistics the RC epoch maintained and
+	// leaves most blocks to the allocator (rcSweepBlock); a full one recomputes
+	// them from the sweep.
+	savedBytes, savedObjects := liveBytes, liveObjects
 	liveBytes, liveObjects = 0, 0
 	lastGranule := heapBlocks*granulesPerBlock - 1
 	for b := uintptr(0); b < heapBlocks; b++ {
@@ -870,10 +893,19 @@ func sweep() (freeBytes uintptr) {
 			}
 		default:
 			if rcByCounts {
-				freeBytes += sweepBlockCounts(b)
+				freeBytes += rcSweepBlock(b)
 			} else {
 				freeBytes += sweepBlock(b)
 			}
+		}
+	}
+	if rcByCounts {
+		// Count-only: the statistics come from the RC epoch, free space is an
+		// estimate (the heap less the live bytes; line fragmentation is ignored).
+		liveBytes, liveObjects = savedBytes, savedObjects
+		freeBytes = 0
+		if total := uint64(heapBlocks) << blockShift; total > liveBytes {
+			freeBytes = uintptr(total - liveBytes)
 		}
 	}
 	return freeBytes

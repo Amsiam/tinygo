@@ -187,10 +187,17 @@ func rcDec(s uintptr) {
 // rcScanFields applies op to every object the pointer fields of the object at
 // granule s refer to.
 func rcScanFields(s uintptr, op int) {
+	e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+	if op == rcOpDec {
+		// The object is dead: its bytes leave the live statistics.
+		if n := uint64(e+1-s) << granuleShift; liveBytes >= n && liveObjects > 0 {
+			liveBytes -= n
+			liveObjects--
+		}
+	}
 	if bmGet(noscanBits, s) {
 		return
 	}
-	e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
 	base := heapBase + s<<granuleShift
 	n := (e + 1 - s) * 2
 	cnt(cntWords, uint64(n))
@@ -229,6 +236,8 @@ func rcDrainPromote() {
 		// the bits too, but the finalizer pass writes pointers into objects that
 		// were promoted a moment ago, between this epoch and the sweep.
 		e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+		liveBytes += uint64(e+1-s) << granuleShift // statistics of a count-only collection
+		liveObjects++
 		barrierObjectLive(s, e)
 		rcScanFields(s, rcOpInc)
 	}
@@ -550,17 +559,6 @@ func sweepLive(s uintptr) bool {
 func sweepBlockCounts(b uintptr) uintptr {
 	const bmWords = granulesPerBlock / 64
 	lo := b * granulesPerBlock
-	// A line is already marked here only if finishThread reserved it, because a
-	// thread allocates into it. That thread may have been stopped halfway through
-	// registerObject, which sets the noscan, end and start bits one by one. The
-	// bits it has set so far belong to no object yet, and rebuilding the bitmaps
-	// from the counts would erase them. The per-object sweep leaves them alone, so
-	// blocks with a reserved line (a few per collection) use it.
-	for w := uintptr(0); w < linesPerBlock/8; w++ {
-		if *(*uint64)(unsafe.Add(lineMarks, b*linesPerBlock+w*8)) != 0 {
-			return sweepBlock(b)
-		}
-	}
 	// The collector must not allocate (it holds gcLock), so the bitmaps being
 	// rebuilt are globals, not locals a closure could capture.
 	sweepNS, sweepNE, sweepNN = [bmWords]uint64{}, [bmWords]uint64{}, [bmWords]uint64{}
@@ -644,8 +642,6 @@ func sweepKeep(b, s uintptr) {
 	for k := i * 2; k <= j*2+1; k++ {
 		sweepMask[k>>6] |= 1 << (k & 63)
 	}
-	liveBytes += uint64(e-s+1) << granuleShift
-	liveObjects++
 	first := i >> (lineShift - granuleShift)
 	last := j >> (lineShift - granuleShift)
 	for l := first; l <= last; l++ {
@@ -670,4 +666,73 @@ func rcRearmLogged() {
 			bmSet(unloggedBits, (ent.addr-heapBase)>>3)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Lazy sweeping (step 4.6, DESIGN.md section 13).
+
+// rcSweepBlock is the sweep of a count-only collection for one block. A block with
+// a line reserved for a thread's current hole is swept now, object by object (see
+// the comment on blockHasReservedLine). Every other block becomes stale and is swept
+// by the allocator when it gets there (lazySweepBlock). It returns the free bytes of
+// a block it swept now.
+func rcSweepBlock(b uintptr) uintptr {
+	if blockHasReservedLine(b) {
+		return sweepBlock(b)
+	}
+	if gcVerify {
+		// Debug builds trace in a count-only collection too. The sweep that would
+		// clear the marks of this block is now deferred, and marks left over would make
+		// the next trace skip these objects as already visited.
+		for w := uintptr(0); w < granulesPerBlock/64; w++ {
+			*(*uint64)(unsafe.Add(markBits, (b*granulesPerBlock/64+w)*8)) = 0
+		}
+	}
+	setBlockState(b, blockStale)
+	return 0
+}
+
+// blockHasReservedLine reports whether a line of the block is marked at this point
+// of a collection, which is only the case if finishThread reserved it because a
+// thread allocates into it. That thread may have been stopped halfway through
+// registerObject, which sets the noscan, end and start bits one by one. The bits it
+// set so far belong to no object yet, and rebuilding the bitmaps from the counts
+// would erase them, so such a block must not be rebuilt. The per-object sweep leaves
+// them alone. The thread also keeps allocating into the block after the collection,
+// and young objects have no count, so it could not be swept from the counts later.
+func blockHasReservedLine(b uintptr) bool {
+	for w := uintptr(0); w < linesPerBlock/8; w++ {
+		if *(*uint64)(unsafe.Add(lineMarks, b*linesPerBlock+w*8)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// lazySweepBlock sweeps a stale block: the allocator calls it, with gcLock held, on
+// the way to a block it wants to allocate into. Threads keep running meanwhile, but
+// none of them allocates into a stale block, and the barrier only touches the
+// unlogged bits, which sweepBlockCounts updates with atomic operations.
+func lazySweepBlock(b uintptr) {
+	sweepBlockCounts(b)
+}
+
+// sweepAllStale sweeps every stale block now. Debug builds do it before they verify
+// the heap, and the allocator could do it when it runs out of blocks.
+func sweepAllStale() {
+	for b := uintptr(0); b < heapBlocks; b++ {
+		if blockStateOf(b) == blockStale {
+			lazySweepBlock(b)
+		}
+	}
+}
+
+// rcStaleDead reports whether the object at granule s is dead and only still has
+// its start bit because its block has not been swept: an object with count 0 in a
+// stale block. A stale block is one that was not swept since the previous collection,
+// so count 0 there means dead; the young objects of a block live in blocks swept
+// after that collection. findObject hides such objects, so that a stale pointer on a
+// stack cannot resurrect one. Pinned objects have no count and are never dead here.
+func rcStaleDead(s uintptr) bool {
+	return blockStateOf(s/granulesPerBlock) == blockStale && rcGet(rcTable, s) == 0 && !bmGet(pinBits, s)
 }
