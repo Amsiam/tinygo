@@ -739,6 +739,7 @@ func waitForFinalizers() {
 func runGC() (freeBytes uintptr) {
 	// The global allocator and the overflow block are abandoned; the sweep
 	// recomputes which of their lines are really in use.
+	phaseStart()
 	globalAlloc = task.GCAlloc{}
 	ovfPtr, ovfLimit = 0, 0
 	memzero(lineMarks, heapBlocks*linesPerBlock)
@@ -748,12 +749,14 @@ func runGC() (freeBytes uintptr) {
 	rcChooseKind()
 
 	gcMarkReachable() // stops the world, marks stacks and globals
+	phase(phaseRoots)
 	if !rcTraceOff {
 		drainMarkStack()
 		if gcVerify {
 			verifyMarked()
 		}
 	}
+	phase(phaseMark)
 	// Barrier coverage checker: the bits and the shadow describe the epoch that
 	// is ending. It must run before the RC epoch, which sets bits of its own for
 	// the objects it promotes.
@@ -777,11 +780,15 @@ func runGC() (freeBytes uintptr) {
 		}
 	}
 
-	// Per-thread allocators: fold statistics and reserve current holes.
+	phase(phaseFinalizers)
+
+	// Per-thread allocator: fold statistics and reserve current holes.
 	sinceBytes, sinceObjects = 0, 0
 	task.ForEachGCAllocStopped(finishThread)
+	phase(phaseThreads)
 
 	freeBytes = sweep()
+	phase(phaseSweep)
 	recycleCursor, freeCursor = 0, 0
 	gcNumGC++
 	rcAfterSweep()
@@ -796,7 +803,9 @@ func runGC() (freeBytes uintptr) {
 	if gcBarrier {
 		barrierEpochEnd()
 	}
+	phase(phaseEpochEnd)
 	gcResumeWorld()
+	phaseEnd()
 	return freeBytes
 }
 
@@ -857,7 +866,11 @@ func sweep() (freeBytes uintptr) {
 				freeBytes += n << blockShift
 			}
 		default:
-			freeBytes += sweepBlock(b)
+			if rcByCounts {
+				freeBytes += sweepBlockCounts(b)
+			} else {
+				freeBytes += sweepBlock(b)
+			}
 		}
 	}
 	return freeBytes

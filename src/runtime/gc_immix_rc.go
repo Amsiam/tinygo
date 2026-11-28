@@ -42,7 +42,10 @@ package runtime
 // the verifier reports over-counts as statistics once a pre-log happened, and
 // treats under-counts as fatal always.
 
-import "unsafe"
+import (
+	"math/bits"
+	"unsafe"
+)
 
 const gcRC = true
 
@@ -60,8 +63,13 @@ const (
 	rcSticky  = 1<<rcBits - 1
 )
 
+// The table is laid out block by block: each block has rcBlockWords words, so the
+// sweep can read a block's counts as a run of words and skip the empty ones
+// without looking at each object.
+const rcBlockWords = (granulesPerBlock + rcPerWord - 1) / rcPerWord
+
 func rcTableBytes() uintptr {
-	return (maxBlocks*granulesPerBlock + rcPerWord - 1) / rcPerWord * 8
+	return maxBlocks * rcBlockWords * 8
 }
 
 const (
@@ -114,12 +122,14 @@ func initRC() {
 }
 
 func rcGet(tab unsafe.Pointer, s uintptr) uint64 {
-	return *(*uint64)(unsafe.Add(tab, s/rcPerWord*8)) >> (s % rcPerWord * rcBits) & rcSticky
+	g := s % granulesPerBlock
+	return *(*uint64)(unsafe.Add(tab, (s/granulesPerBlock*rcBlockWords+g/rcPerWord)*8)) >> (g % rcPerWord * rcBits) & rcSticky
 }
 
 func rcPut(tab unsafe.Pointer, s uintptr, v uint64) {
-	w := (*uint64)(unsafe.Add(tab, s/rcPerWord*8))
-	sh := s % rcPerWord * rcBits
+	g := s % granulesPerBlock
+	w := (*uint64)(unsafe.Add(tab, (s/granulesPerBlock*rcBlockWords+g/rcPerWord)*8))
+	sh := g % rcPerWord * rcBits
 	*w = *w&^(rcSticky<<sh) | v<<sh
 }
 
@@ -234,13 +244,16 @@ func rcEpoch() {
 		bmClear(rootBits, s)
 		rcInc(s)
 	}
+	phase(phaseEpochRoots)
 	rcLogDone = rcLogProcess(0)
+	phase(phaseEpochLog)
 
 	for i := uintptr(0); i < rootPrevN; i++ {
 		rcDec(*(*uintptr)(unsafe.Add(rootPrev, i*8)))
 	}
 	rcLogDecrement(0, rcLogDone)
 	rcDrainDead()
+	phase(phaseEpochDec)
 
 	if gcVerify {
 		rcVerify()
@@ -517,4 +530,113 @@ func sweepLive(s uintptr) bool {
 		return rcGet(rcTable, s) != 0
 	}
 	return bmGet(markBits, s)
+}
+
+// sweepBlockCounts is the sweep of a count-only collection for a block of small
+// and medium objects. It does not visit dead objects: the live ones are exactly
+// those with a count above 0 (or pinned), found by reading the block's counts a
+// word at a time. The block's start, end and noscan bitmaps are rebuilt from them,
+// and everything else in the block, dead objects included, is cleared in bulk.
+// It returns the number of free bytes in the block.
+func sweepBlockCounts(b uintptr) uintptr {
+	const bmWords = granulesPerBlock / 64
+	lo := b * granulesPerBlock
+	hi := lo + granulesPerBlock - 1
+	// A line is already marked here only if finishThread reserved it, because a
+	// thread allocates into it. That thread may have been stopped halfway through
+	// registerObject, which sets the noscan, end and start bits one by one. The
+	// bits it has set so far belong to no object yet, and rebuilding the bitmaps
+	// from the counts would erase them. The per-object sweep leaves them alone, so
+	// blocks with a reserved line (a few per collection) use it.
+	for w := uintptr(0); w < linesPerBlock/8; w++ {
+		if *(*uint64)(unsafe.Add(lineMarks, b*linesPerBlock+w*8)) != 0 {
+			return sweepBlock(b)
+		}
+	}
+	// The collector must not allocate (it holds gcLock), so the bitmaps being
+	// rebuilt are globals, not locals a closure could capture.
+	sweepNS, sweepNE, sweepNN = [bmWords]uint64{}, [bmWords]uint64{}, [bmWords]uint64{}
+
+	words := (*[rcBlockWords]uint64)(unsafe.Add(rcTable, b*rcBlockWords*8))
+	for w, v := range words {
+		if v == 0 {
+			continue
+		}
+		for k := uintptr(0); v != 0; k, v = k+1, v>>rcBits {
+			if v&rcSticky != 0 {
+				sweepKeep(b, lo+uintptr(w)*rcPerWord+k)
+			}
+		}
+	}
+	// Pinned objects have no count. Count each of them once.
+	for w := uintptr(0); w < bmWords; w++ {
+		for p := *(*uint64)(unsafe.Add(pinBits, (lo/64+w)*8)); p != 0; p &= p - 1 {
+			s := lo + w*64 + uintptr(bits.TrailingZeros64(p))
+			if bmGet(startBits, s) && rcGet(rcTable, s) == 0 {
+				sweepKeep(b, s)
+			}
+		}
+	}
+
+	for w := uintptr(0); w < bmWords; w++ {
+		*(*uint64)(unsafe.Add(startBits, (lo/64+w)*8)) = sweepNS[w]
+		*(*uint64)(unsafe.Add(endBits, (lo/64+w)*8)) = sweepNE[w]
+		*(*uint64)(unsafe.Add(noscanBits, (lo/64+w)*8)) = sweepNN[w]
+		*(*uint64)(unsafe.Add(markBits, (lo/64+w)*8)) = 0
+	}
+	// Barrier bits: dead objects lose theirs, every live object starts the next
+	// epoch with all of its pointer words unlogged.
+	for w := uintptr(0); w < granulesPerBlock/32; w++ {
+		*(*uint64)(unsafe.Add(unloggedBits, (lo/32+w)*8)) = 0
+	}
+	for s, ok := bmNext(startBits, lo, hi); ok; s, ok = bmNext(startBits, s+1, hi) {
+		e, _ := bmNext(endBits, s, hi)
+		barrierObjectLive(s, e)
+		if s == hi {
+			break
+		}
+	}
+
+	used := uintptr(0)
+	for l := uintptr(0); l < linesPerBlock; l++ {
+		if lineMark(b, l) != 0 {
+			used++
+		}
+	}
+	switch used {
+	case 0:
+		setBlockState(b, blockFree)
+	case linesPerBlock:
+		setBlockState(b, blockFull)
+	default:
+		setBlockState(b, blockRecycle)
+	}
+	return (linesPerBlock - used) << lineShift
+}
+
+// Scratch bitmaps of sweepBlockCounts: the start, end and noscan bits of the
+// objects that survive in the block being swept.
+var sweepNS, sweepNE, sweepNN [granulesPerBlock / 64]uint64
+
+// sweepKeep records the object starting at granule s of block b as surviving.
+func sweepKeep(b, s uintptr) {
+	lo := b * granulesPerBlock
+	e, ok := bmNext(endBits, s, lo+granulesPerBlock-1)
+	if !ok {
+		runtimeFatal("gc: object without end bit")
+	}
+	i := s - lo
+	sweepNS[i>>6] |= 1 << (i & 63)
+	j := e - lo
+	sweepNE[j>>6] |= 1 << (j & 63)
+	if bmGet(noscanBits, s) {
+		sweepNN[i>>6] |= 1 << (i & 63)
+	}
+	liveBytes += uint64(e-s+1) << granuleShift
+	liveObjects++
+	first := i >> (lineShift - granuleShift)
+	last := j >> (lineShift - granuleShift)
+	for l := first; l <= last; l++ {
+		*(*uint8)(unsafe.Add(lineMarks, b*linesPerBlock+l)) = 1
+	}
 }

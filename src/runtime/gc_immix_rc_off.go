@@ -20,8 +20,9 @@ func scanPrecise(s, e uintptr) {}
 
 func rcPointerWord(s, k uintptr) bool { return true }
 
-func rcChooseKind() {}
-func rcAfterSweep() {}
+func rcChooseKind()                      {}
+func sweepBlockCounts(b uintptr) uintptr { return 0 }
+func rcAfterSweep()                      {}
 
 const rcWhy = ""
 
