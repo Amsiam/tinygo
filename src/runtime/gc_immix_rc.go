@@ -81,6 +81,9 @@ var (
 	// the one-epoch deferral of root decrements.
 	rcFreeObjs, rcFreeBytes uint64
 	rcKeepObjs, rcKeepBytes uint64
+	// Why the kept ones are kept, in bytes (the over-count split needs the
+	// verifier's recomputation, so it is only filled with gcVerify).
+	rcKeepSticky, rcKeepUnknown, rcKeepOver, rcKeepOther uint64
 )
 
 func initRC() {
@@ -246,8 +249,20 @@ func rcAfterFinalizers() {
 				rcFreeObjs++
 				rcFreeBytes += uint64(e-s+1) << granuleShift
 			} else {
+				n := uint64(e-s+1) << granuleShift
 				rcKeepObjs++
-				rcKeepBytes += uint64(e-s+1) << granuleShift
+				rcKeepBytes += n
+				c := rcGet(rcTable, s)
+				switch _, known := layoutOf(s); {
+				case c == 3 && !known && !bmGet(noscanBits, s):
+					rcKeepUnknown += n // unknown layout: counted sticky on purpose
+				case c == 3:
+					rcKeepSticky += n // three or more references: the count saturated
+				case gcVerify && c > rcGet(rcCheckTab, s):
+					rcKeepOver += n // a pre-log left the count too high
+				default:
+					rcKeepOther += n // held by other garbage: a cycle, or what hangs off one
+				}
 			}
 		}
 		if !bmGet(markBits, s) && rcGet(rcTable, s) != 0 {
@@ -262,6 +277,8 @@ func rcAfterFinalizers() {
 	if gcStats {
 		println("gc rc: trace freed", uint(rcFreeObjs), "objects", uint(rcFreeBytes), "bytes with count 0;",
 			uint(rcKeepObjs), "objects", uint(rcKeepBytes), "bytes with a count above 0 (cumulative)")
+		println("gc rc: kept bytes: saturated", uint(rcKeepSticky), "unknown layout", uint(rcKeepUnknown),
+			"over-counted", uint(rcKeepOver), "other (cycles etc)", uint(rcKeepOther))
 	}
 	// A marked object with no count was resurrected for a finalizer (or lost its
 	// count above): count it as sticky, with its referents incremented.
