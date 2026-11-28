@@ -1,9 +1,9 @@
-//go:build gc.immix && gcbarrier && gcrc
+//go:build gc.immix && gcbarrier && gc.lxr
 
 package runtime
 
 // Reference counts for the Immix heap (milestone M4, step 4.2; DESIGN.md
-// sections 4 to 6). Build tag: gcrc (needs gcbarrier).
+// sections 4 to 6). Selected with -gc=lxr.
 //
 // References: Zhao, Blackburn, McKinley, "Low-Latency, High-Throughput Garbage
 // Collection" (LXR), PLDI 2022, sections 3.1 to 3.3 (coalescing, deferred
@@ -415,7 +415,7 @@ func rcLogDecrement(from, to uintptr) {
 // ---------------------------------------------------------------------------
 // Count-only collections (step 4.3b).
 //
-// Two kinds of collection exist in a gcrc build:
+// Two kinds of collection exist in a -gc=lxr build:
 //
 //   - full: the stop-the-world trace of steps 1 to 4.2, followed by an RC epoch
 //     that is checked against the marks. It runs for runtime.GC(), when a

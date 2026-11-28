@@ -1,8 +1,8 @@
-//go:build gc.immix && !(gcbarrier && gcrc)
+//go:build gc.immix && !(gcbarrier && gc.lxr)
 
 package runtime
 
-// Without -tags=gcbarrier,gcrc the reference counting hooks compile to nothing.
+// Without -gc=lxr the reference counting hooks compile to nothing.
 
 const gcRC = false
 

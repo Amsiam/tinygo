@@ -115,7 +115,7 @@ var (
 	gcLock task.PMutex
 
 	// gcForceFull makes the next collection a full one (a trace) even when the
-	// reference counts could reclaim on their own (gcrc builds only; runGC clears it).
+	// reference counts could reclaim on their own (-gc=lxr only; runGC clears it).
 	gcForceFull bool
 )
 
@@ -743,7 +743,7 @@ func runGC() (freeBytes uintptr) {
 	ovfPtr, ovfLimit = 0, 0
 	memzero(lineMarks, heapBlocks*linesPerBlock)
 
-	// A full collection traces; a count-only one (gcrc builds) lets the counts
+	// A full collection traces; a count-only one (-gc=lxr) lets the counts
 	// decide. Debug builds trace in both, to check the counts against the marks.
 	rcChooseKind()
 

@@ -149,6 +149,11 @@ func (c *Config) BuildTags() []string {
 		"gc." + c.GC(), "scheduler." + c.Scheduler(), // used inside the runtime package
 		"tinygo.unwind." + c.PanicUnwind(),
 		"serial." + c.Serial()}...) // used inside the machine package
+	if c.GC() == "lxr" {
+		// -gc=lxr is the Immix heap with the write barrier and reference counting
+		// (src/runtime/gc_immix_rc.go), so it selects the Immix runtime files.
+		tags = append(tags, "gc.immix", "gcbarrier")
+	}
 	switch c.Scheduler() {
 	case "threads", "cores":
 	default:
@@ -174,11 +179,11 @@ func (c *Config) GC() string {
 }
 
 // NeedsWriteBarrier returns true if the compiler should call runtime.gcWriteBarrier
-// before every store of a heap pointer. Only the Immix collector implements the
-// barrier and it is opt-in with -tags=gcbarrier, so that the barrier can be
-// measured on and off with the same collector.
+// before every store of a heap pointer. Only the Immix-based collectors implement
+// the barrier. For -gc=immix it is opt-in with -tags=gcbarrier, so that the
+// barrier can be measured on and off with the same collector; -gc=lxr needs it.
 func (c *Config) NeedsWriteBarrier() bool {
-	return c.GC() == "immix" && slices.Contains(c.Options.Tags, "gcbarrier")
+	return c.GC() == "lxr" || (c.GC() == "immix" && slices.Contains(c.Options.Tags, "gcbarrier"))
 }
 
 // NeedsStackObjects returns true if the compiler should insert stack objects

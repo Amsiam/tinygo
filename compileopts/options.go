@@ -11,7 +11,7 @@ import (
 var (
 	validBuildModeOptions     = []string{"default", "c-shared", "wasi-legacy"}
 	validLibcOptions          = []string{"musl", "glibc"}
-	validGCOptions            = []string{"none", "leaking", "conservative", "custom", "precise", "boehm", "immix"}
+	validGCOptions            = []string{"none", "leaking", "conservative", "custom", "precise", "boehm", "immix", "lxr"}
 	validSchedulerOptions     = []string{"none", "tasks", "asyncify", "threads", "cores"}
 	validSerialOptions        = []string{"none", "uart", "usb", "rtt"}
 	validPrintSizeOptions     = []string{"none", "short", "full", "html"}
