@@ -22,6 +22,7 @@ func rcPointerWord(s, k uintptr) bool { return true }
 
 func rcChooseKind()                      {}
 func sweepBlockCounts(b uintptr) uintptr { return 0 }
+func rcRearmLogged()                     {}
 func rcAfterSweep()                      {}
 
 const rcWhy = ""

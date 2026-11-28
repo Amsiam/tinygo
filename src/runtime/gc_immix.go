@@ -768,6 +768,9 @@ func runGC() (freeBytes uintptr) {
 			rcFinalizerRoots()
 		}
 		rcEpoch()
+		if rcByCounts {
+			rcRearmLogged()
+		}
 	}
 
 	// Queue finalizers of unreachable objects and resurrect those objects (and

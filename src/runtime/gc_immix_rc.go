@@ -44,6 +44,7 @@ package runtime
 
 import (
 	"math/bits"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -549,7 +550,6 @@ func sweepLive(s uintptr) bool {
 func sweepBlockCounts(b uintptr) uintptr {
 	const bmWords = granulesPerBlock / 64
 	lo := b * granulesPerBlock
-	hi := lo + granulesPerBlock - 1
 	// A line is already marked here only if finishThread reserved it, because a
 	// thread allocates into it. That thread may have been stopped halfway through
 	// registerObject, which sets the noscan, end and start bits one by one. The
@@ -564,6 +564,7 @@ func sweepBlockCounts(b uintptr) uintptr {
 	// The collector must not allocate (it holds gcLock), so the bitmaps being
 	// rebuilt are globals, not locals a closure could capture.
 	sweepNS, sweepNE, sweepNN = [bmWords]uint64{}, [bmWords]uint64{}, [bmWords]uint64{}
+	sweepMask = [granulesPerBlock / 32]uint64{}
 
 	words := (*[rcBlockWords]uint64)(unsafe.Add(rcTable, b*rcBlockWords*8))
 	for w, v := range words {
@@ -592,17 +593,13 @@ func sweepBlockCounts(b uintptr) uintptr {
 		*(*uint64)(unsafe.Add(noscanBits, (lo/64+w)*8)) = sweepNN[w]
 		*(*uint64)(unsafe.Add(markBits, (lo/64+w)*8)) = 0
 	}
-	// Barrier bits: dead objects lose theirs, every live object starts the next
-	// epoch with all of its pointer words unlogged.
+	// Barrier bits: dead objects lose theirs, live objects keep theirs. The bits of
+	// live objects are already right: the fields that were logged in this epoch are
+	// armed again from the log (rcRearmLogged) and promoted objects by promotion.
+	// The AND is atomic, one word at a time, so a bit a running thread clears at the
+	// same moment (a barrier claim) is never put back.
 	for w := uintptr(0); w < granulesPerBlock/32; w++ {
-		*(*uint64)(unsafe.Add(unloggedBits, (lo/32+w)*8)) = 0
-	}
-	for s, ok := bmNext(startBits, lo, hi); ok; s, ok = bmNext(startBits, s+1, hi) {
-		e, _ := bmNext(endBits, s, hi)
-		barrierObjectLive(s, e)
-		if s == hi {
-			break
-		}
+		atomic.AndUint64((*uint64)(unsafe.Add(unloggedBits, (lo/32+w)*8)), sweepMask[w])
 	}
 
 	used := uintptr(0)
@@ -624,7 +621,10 @@ func sweepBlockCounts(b uintptr) uintptr {
 
 // Scratch bitmaps of sweepBlockCounts: the start, end and noscan bits of the
 // objects that survive in the block being swept.
-var sweepNS, sweepNE, sweepNN [granulesPerBlock / 64]uint64
+var (
+	sweepNS, sweepNE, sweepNN [granulesPerBlock / 64]uint64
+	sweepMask                 [granulesPerBlock / 32]uint64 // unlogged-bit words of the surviving objects
+)
 
 // sweepKeep records the object starting at granule s of block b as surviving.
 func sweepKeep(b, s uintptr) {
@@ -640,11 +640,34 @@ func sweepKeep(b, s uintptr) {
 	if bmGet(noscanBits, s) {
 		sweepNN[i>>6] |= 1 << (i & 63)
 	}
+	// The pointer words of the object: two per granule.
+	for k := i * 2; k <= j*2+1; k++ {
+		sweepMask[k>>6] |= 1 << (k & 63)
+	}
 	liveBytes += uint64(e-s+1) << granuleShift
 	liveObjects++
 	first := i >> (lineShift - granuleShift)
 	last := j >> (lineShift - granuleShift)
 	for l := first; l <= last; l++ {
 		*(*uint8)(unsafe.Add(lineMarks, b*linesPerBlock+l)) = 1
+	}
+}
+
+// rcRearmLogged runs in a count-only collection after the RC epoch and before the
+// sweep. The sweep no longer re-arms every live object, so the fields that were
+// logged in the epoch that is ending (their unlogged bit is clear) get it back here,
+// if their object is still alive. Objects that died keep nothing: their bits are
+// cleared by the sweep.
+func rcRearmLogged() {
+	end := uintptr(barrierTop)
+	for i := uintptr(0); i < end; i++ {
+		ent := (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
+		s, ok := findObject(ent.addr)
+		if !ok || rcGet(rcTable, s) == 0 {
+			continue
+		}
+		if k := (ent.addr - (heapBase + s<<granuleShift)) / unsafe.Sizeof(uintptr(0)); wordIsPointer(s, k) {
+			bmSet(unloggedBits, (ent.addr-heapBase)>>3)
+		}
 	}
 }
