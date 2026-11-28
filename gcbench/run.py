@@ -5,7 +5,8 @@
   ./run.py --runs 1 --benchmarks bintrees --configs tinygo-immix
 
 Configs: go (standard Go), tinygo-conservative, tinygo-precise, tinygo-immix,
-tinygo-immix-barrier (immix with the write barrier on; nothing consumes the log).
+tinygo-immix-barrier (immix with the write barrier on; nothing consumes the log),
+tinygo-lxr (immix + barrier + reference counting, -gc=lxr).
 Peak RSS comes from wait4's rusage, so it is measured identically for all
 configs. Everything else is printed by the benchmark itself (probe/probe.go).
 """
@@ -14,7 +15,7 @@ import argparse, csv, os, re, statistics, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 TINYGO = os.path.join(HERE, "..", "build", "tinygo")
 ALL_BENCH = ["bintrees", "mapcache", "jsonloop", "prodcons"]
-ALL_CONFIGS = ["go", "tinygo-conservative", "tinygo-precise", "tinygo-immix"]
+ALL_CONFIGS = ["go", "tinygo-conservative", "tinygo-precise", "tinygo-immix", "tinygo-immix-barrier", "tinygo-lxr"]
 METRICS = ["ms", "gcs", "maxpause_us", "p99_us", "p999_us", "alloc_mb", "rss_mb"]
 
 def env():

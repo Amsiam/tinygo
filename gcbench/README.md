@@ -118,3 +118,55 @@ Caveats:
   layout bookkeeping costs on these four programs.
 * This is a lower bound for a complete collector: the barrier's work in a
   reference-counting collector (processing the log) is not measured here.
+
+## Evaluation of all collectors, including `-gc=lxr` (step 4.4)
+
+10 runs per cell, mean ± sample stddev, one session, `./run.py --runs 10`. Full
+tables (runtime, RSS, collections, max, p99 and p99.9 pauses) are in
+`results/eval44-summary.md`, every run in `results/eval44-raw.csv`.
+
+Runtime (ms):
+
+| benchmark | go | conservative | precise | immix | immix + barrier | lxr |
+|---|---|---|---|---|---|---|
+| bintrees | 917 ± 223 | 904 ± 13 | 854 ± 11 | 1182 ± 31 | 1620 ± 88 | 1414 ± 48 |
+| mapcache | 868 ± 36 | 1591 ± 39 | 1264 ± 66 | 1044 ± 50 | 1213 ± 54 | 1363 ± 32 |
+| jsonloop | 748 ± 3 | 1042 ± 18 | 1013 ± 21 | 984 ± 9 | 1203 ± 50 | 1234 ± 31 |
+| prodcons | 973 ± 12 | 2462 ± 30 | 2397 ± 36 | 1372 ± 24 | 1732 ± 61 | 1767 ± 58 |
+
+p99 observed pause (us):
+
+| benchmark | go | conservative | precise | immix | immix + barrier | lxr |
+|---|---|---|---|---|---|---|
+| bintrees | 585 ± 626 | 9210 ± 149 | 7007 ± 284 | 15874 ± 433 | 20104 ± 1276 | 24375 ± 1209 |
+| mapcache | 129 ± 25 | 16533 ± 294 | 5530 ± 956 | 5146 ± 147 | 6885 ± 240 | 9944 ± 454 |
+| jsonloop | 88 ± 6 | 80 ± 15 | 71 ± 4 | 1448 ± 178 | 1883 ± 125 | 1781 ± 162 |
+| prodcons | 291 ± 34 | 2485 ± 90 | 121 ± 57 | 1328 ± 33 | 2184 ± 323 | 2935 ± 149 |
+
+What the numbers say:
+
+* **`-gc=lxr` does not reduce pauses yet; it makes them longer.** Against plain
+  immix its p99 is higher on all four programs (bintrees 24.4 ms against 15.9,
+  mapcache 9.9 against 5.1, prodcons 2.9 against 1.3), and against immix with the
+  barrier it is higher on three of four (jsonloop is level).
+* **It is slower than plain immix on throughput on all four programs** (14% to
+  36%). Against immix with the barrier alone it is faster on bintrees, slower on
+  mapcache, and level on jsonloop and prodcons. Most of the cost is the barrier.
+* Peak RSS of lxr is 1 to 9 MiB above plain immix (mapcache 60.3 against 51.7).
+* The standard Go runtime has pauses 10 to 100 times shorter than any TinyGo
+  collector here, because it collects concurrently.
+* The precise collector has the shortest pauses of the TinyGo ones on jsonloop and
+  prodcons (it collects rarely, 9 and 34 times, with a larger heap).
+
+Why lxr has not won, as far as this evidence goes: every collection is still a
+stop-the-world pause that does root scanning, the RC epoch, and a sweep of every
+block. LXR's low pauses in the paper come from doing the count updates and the
+sweep concurrently and from sweeping only young blocks; neither is built here. The
+counts currently add work to the pause without removing any. This has not been
+profiled: the split of a pause between root scan, log processing, promotion, dead
+processing and sweep is not measured, so which part dominates is unknown.
+
+Caveats: the pause is measured by a probe goroutine and includes scheduler jitter
+(see above); the programs run about 1 s on heaps of tens of MiB; one machine; the
+number of collections is counted by each collector in its own way (lxr counts
+count-only collections too).
