@@ -80,7 +80,18 @@ const (
 	rcOpDecLive        // decrement the referents that were marked
 )
 
+// Per-block flags that say which blocks a count-only collection must look at (step
+// S1, DESIGN.md section 14.5; LXR section 3.3.1 sweeps "the blocks that contain
+// young objects" and, after the decrements, the blocks "containing objects which
+// received a decrement"). Only a decrement to zero can free a line, so only that
+// marks a block dirty. Nothing else changes, so no other block is touched.
+const (
+	flagYoung uint8 = 1 << iota // an allocator may have put objects here since the block was last swept
+	flagDirty                   // an object here reached count 0, or was freed, since then
+)
+
 var (
+	blockFlags unsafe.Pointer // one byte per block
 	rcTable    unsafe.Pointer // 6 bits per granule
 	rcCheckTab unsafe.Pointer // the verifier's recomputation
 	rootBits   unsafe.Pointer // one bit per granule: hit by a root scan this epoch
@@ -120,6 +131,46 @@ func initRC() {
 	rootPrev = reserve(rcQueueEntries * 8)
 	promoteQ = reserve(rcQueueEntries * 8)
 	deadQ = reserve(rcQueueEntries * 8)
+	blockFlags = reserve(maxBlocks)
+}
+
+func blockFlagsOf(b uintptr) uint8     { return *(*uint8)(unsafe.Add(blockFlags, b)) }
+func setBlockFlags(b uintptr, f uint8) { *(*uint8)(unsafe.Add(blockFlags, b)) = f }
+
+// rcBlockYoung records that an allocator was handed the block (gcLock is held).
+func rcBlockYoung(b uintptr) { *(*uint8)(unsafe.Add(blockFlags, b)) |= flagYoung }
+
+// rcBlockDirty records that an object in the block died or was freed. It runs in the
+// pause (rcDec) or under gcLock (free). Large objects are not flagged: the sweep
+// visits every one of them in each collection anyway.
+func rcBlockDirty(b uintptr) {
+	if blockStateOf(b) != blockLargeHead {
+		*(*uint8)(unsafe.Add(blockFlags, b)) |= flagDirty
+	}
+}
+
+// rcCheckHoleYoung is a debug check, called by finishThread: the block of every
+// thread's current hole is young (rcBlockYoung sets the flag when the block is
+// taken, and the sweeps keep it while the hole's lines are reserved). If it were
+// not, a count-only collection could treat the block as only dirty, clear the
+// reservation with the old line marks, and hand the thread's lines to another one.
+func rcCheckHoleYoung(b uintptr) {
+	if gcVerify && blockFlagsOf(b)&flagYoung == 0 {
+		println("gc verify: thread hole in block", b, "state", blockStateOf(b), "flags", blockFlagsOf(b))
+		runtimeFatal("gc verify: a thread's hole is in a block that is not young")
+	}
+}
+
+// zeroYoungLineMarks runs at the start of a count-only collection. The line marks of
+// a block that is not young stay valid (nothing was allocated in it, and a dirty
+// block's are zeroed when it is handled), but a young block's marks are rebuilt, and
+// finishThread is about to reserve the threads' holes on top of them.
+func zeroYoungLineMarks() {
+	for b := uintptr(0); b < heapBlocks; b++ {
+		if blockFlagsOf(b)&flagYoung != 0 {
+			memzero(unsafe.Add(lineMarks, b*linesPerBlock), linesPerBlock)
+		}
+	}
 }
 
 func rcGet(tab unsafe.Pointer, s uintptr) uint64 {
@@ -158,6 +209,7 @@ func rcInc(s uintptr) {
 		if _, known := layoutOf(s); !known && !bmGet(noscanBits, s) {
 			rcPut(rcTable, s, rcSticky) // unknown layout: sticky
 			rcStickyNew++
+			cnt(cntStuck, 1)
 		} else {
 			rcPut(rcTable, s, 1)
 		}
@@ -166,6 +218,7 @@ func rcInc(s uintptr) {
 		rcPut(rcTable, s, c+1)
 		if c+1 == rcSticky {
 			rcStickyNew++
+			cnt(cntStuck, 1)
 		}
 	}
 }
@@ -179,6 +232,7 @@ func rcDec(s uintptr) {
 		rcPut(rcTable, s, c-1)
 		if c == 1 {
 			rcDied++
+			rcBlockDirty(s / granulesPerBlock)
 			rcPush(deadQ, &deadN, s)
 		}
 	}
@@ -300,6 +354,7 @@ func rcAfterFinalizers() {
 				n := uint64(e-s+1) << granuleShift
 				rcKeepObjs++
 				rcKeepBytes += n
+				cnt(cntTraceFreed, 1)
 				c := rcGet(rcTable, s)
 				switch _, known := layoutOf(s); {
 				case c == rcSticky && !known && !bmGet(noscanBits, s):
@@ -609,6 +664,7 @@ func sweepBlockCounts(b uintptr) uintptr {
 			used++
 		}
 	}
+	setBlockFlags(b, 0)
 	switch used {
 	case 0:
 		setBlockState(b, blockFree)
@@ -675,25 +731,71 @@ func rcRearmLogged() {
 // ---------------------------------------------------------------------------
 // Lazy sweeping (step 4.6, DESIGN.md section 13).
 
-// rcSweepBlock is the sweep of a count-only collection for one block. A block with
-// a line reserved for a thread's current hole is swept now, object by object (see
-// the comment on blockHasReservedLine). Every other block becomes stale and is swept
-// by the allocator when it gets there (lazySweepBlock). It returns the free bytes of
-// a block it swept now.
+// rcSweepBlock is the sweep of a count-only collection for one block (step S1). Only
+// a block that can have changed is handled: one that is young or dirty (see the flags).
+// Every other block keeps its state and line marks, and a stale block stays stale.
+//
+// A handled block with a line reserved for a thread's current hole is swept now, object
+// by object (see the comment on blockHasReservedLine), and stays young because the
+// thread keeps allocating into it. Every other handled block becomes stale and is swept
+// by the allocator when it gets there (lazySweepBlock). It returns the free bytes of a
+// block it swept now.
 func rcSweepBlock(b uintptr) uintptr {
+	f := blockFlagsOf(b)
+	switch {
+	case blockStateOf(b) == blockStale:
+		// Not swept since an earlier collection, and no allocator has been into it:
+		// the lazy sweep reads everything it needs from the counts.
+		setBlockFlags(b, 0)
+		cnt(cntBlocksStale, 1)
+		return 0
+	case f == 0:
+		if blockStateOf(b) == blockInUse {
+			runtimeFatal("gc: block in use without the young flag")
+		}
+		cnt(cntBlocksSkipped, 1)
+		return 0
+	}
+	if f&flagYoung == 0 {
+		// Dirty only. Its marks are those of its last sweep; a young block's were zeroed
+		// at the start of the collection (zeroYoungLineMarks), and no thread's hole
+		// can be in this one.
+		memzero(unsafe.Add(lineMarks, b*linesPerBlock), linesPerBlock)
+		cnt(cntBlocksDirty, 1)
+	} else {
+		cnt(cntBlocksYoung, 1)
+	}
 	if blockHasReservedLine(b) {
+		setBlockFlags(b, flagYoung)
 		return sweepBlock(b)
 	}
-	if gcVerify {
-		// Debug builds trace in a count-only collection too. The sweep that would
-		// clear the marks of this block is now deferred, and marks left over would make
-		// the next trace skip these objects as already visited.
-		for w := uintptr(0); w < granulesPerBlock/64; w++ {
-			*(*uint64)(unsafe.Add(markBits, (b*granulesPerBlock/64+w)*8)) = 0
-		}
-	}
+	setBlockFlags(b, 0)
 	setBlockState(b, blockStale)
 	return 0
+}
+
+// rcVerifySwept runs in verifyHeap for every object that is left after a collection
+// (all stale blocks swept). One with count 0 that is not pinned should have been freed.
+// This is what catches a count-only collection that skipped a block it should have
+// handled: a missing dirty flag keeps a dead object and its lines.
+func rcVerifySwept(s uintptr) {
+	if rcGet(rcTable, s) == 0 && !bmGet(pinBits, s) {
+		println("gc verify: object", heapBase+s<<granuleShift, "has count 0 and survived the sweep; block state", blockStateOf(s/granulesPerBlock), "flags", blockFlagsOf(s/granulesPerBlock))
+		runtimeFatal("gc verify: dead object kept by the sweep")
+	}
+}
+
+// rcFullSweepBlock is the sweep of a full collection for one block. The flags come out
+// as after a count-only collection: a block that holds a thread's hole is young.
+func rcFullSweepBlock(b uintptr) uintptr {
+	reserved := blockHasReservedLine(b)
+	free := sweepBlock(b)
+	if reserved {
+		setBlockFlags(b, flagYoung)
+	} else {
+		setBlockFlags(b, 0)
+	}
+	return free
 }
 
 // blockHasReservedLine reports whether a line of the block is marked at this point

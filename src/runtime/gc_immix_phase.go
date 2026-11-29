@@ -22,10 +22,16 @@ const (
 
 // Event counters of the profile.
 const (
-	cntEntries  = iota // log entries processed
-	cntPromoted        // objects promoted
-	cntDied            // objects that died
-	cntWords           // words looked at while scanning fields
-	cntPointers        // pointer words that led to findObject
+	cntEntries       = iota // log entries processed
+	cntPromoted             // objects promoted
+	cntDied                 // objects that died
+	cntWords                // words looked at while scanning fields
+	cntPointers             // pointer words that led to findObject
+	cntBlocksYoung          // count-only: blocks handled because a thread allocated into them
+	cntBlocksDirty          // count-only: blocks handled only because an object in them died
+	cntBlocksStale          // count-only: blocks that were already stale
+	cntBlocksSkipped        // count-only: blocks left alone (neither young nor dirty)
+	cntStuck                // objects whose count became sticky
+	cntTraceFreed           // objects a full trace freed although their count was above 0
 	cntCount
 )

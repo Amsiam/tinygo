@@ -24,6 +24,12 @@ func rcChooseKind()                      {}
 func sweepBlockCounts(b uintptr) uintptr { return 0 }
 func rcRearmLogged()                     {}
 func rcSweepBlock(b uintptr) uintptr     { return 0 }
+func rcFullSweepBlock(b uintptr) uintptr { return sweepBlock(b) }
+func rcBlockYoung(b uintptr)             {}
+func rcBlockDirty(b uintptr)             {}
+func zeroYoungLineMarks()                {}
+func rcCheckHoleYoung(b uintptr)         {}
+func rcVerifySwept(s uintptr)            {}
 func lazySweepBlock(b uintptr)           {}
 func sweepAllStale()                     {}
 func rcStaleDead(s uintptr) bool         { return false }

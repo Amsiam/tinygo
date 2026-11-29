@@ -3,22 +3,25 @@
 package runtime
 
 // Pause profile (-tags=gcphases). Times the phases of a collection with nanotime
-// and prints the running totals every phaseReportEvery collections, so the last
+// and prints, after every collection, one line with its pause (from the start of
+// runGC to the world resumed) and one with the running totals, so the last totals
 // line a program prints is its total. It exists to find out where a pause goes
-// (PROGRESS.md, step 4.5); it does not verify anything and is cheap enough to
-// leave the program's behavior alone.
-
-const phaseReportEvery = 8
+// (PROGRESS.md, step 4.5) and to report what LXR's Table 7 reports (pause
+// percentiles, barrier rate, reclamation split); it does not verify anything.
 
 var (
 	phaseTotal [phaseCount]int64 // nanoseconds
 	phaseCnts  [cntCount]uint64
+	phaseBegin int64
 	phaseLast  int64
 	phaseGCs   uint64
 	phaseFulls uint64
 )
 
-func phaseStart() { phaseLast = nanotime() }
+func phaseStart() {
+	phaseLast = nanotime()
+	phaseBegin = phaseLast
+}
 
 func cnt(i int, n uint64) { phaseCnts[i] += n }
 
@@ -32,12 +35,12 @@ func phase(i int) {
 func phaseEnd() {
 	phase(phaseResume)
 	phaseGCs++
+	full := 0
 	if !rcByCounts {
 		phaseFulls++
+		full = 1
 	}
-	if phaseGCs%phaseReportEvery != 0 {
-		return
-	}
+	print("gc pause: us=", (phaseLast-phaseBegin)/1000, " full=", full, "\n")
 	print("gc phases: n=", phaseGCs, " full=", phaseFulls)
 	var total int64
 	for i, name := range [...]string{"roots", "mark", "eroots", "elog", "edec", "fin", "threads", "sweep", "eend", "resume", "logscan", "promote", "dead"} {
@@ -45,8 +48,9 @@ func phaseEnd() {
 		total += phaseTotal[i]
 	}
 	print(" total_us=", total/1000)
-	for i, name := range [...]string{"entries", "promoted", "died", "words", "ptrs"} {
+	for i, name := range [...]string{"entries", "promoted", "died", "words", "ptrs", "bYoung", "bDirty", "bStale", "bSkip", "stuck", "traceFreed"} {
 		print(" ", name, "=", phaseCnts[i])
 	}
+	print(" allocs=", gcMallocs)
 	println()
 }

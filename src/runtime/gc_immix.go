@@ -290,6 +290,7 @@ func nextHole(a *task.GCAlloc) bool {
 			}
 		}
 		setBlockState(b, blockInUse)
+		rcBlockYoung(b)
 		a.Block = b
 		a.Line = 0
 		a.Active = true
@@ -324,6 +325,7 @@ func allocSmall(a *task.GCAlloc, size uintptr) uintptr {
 				return 0
 			}
 			setBlockState(b, blockInUse)
+			rcBlockYoung(b)
 			ovfPtr = blockAddr(b)
 			ovfLimit = ovfPtr + blockSize
 		}
@@ -543,6 +545,7 @@ func free(ptr unsafe.Pointer) {
 		runtimeFatal("free: invalid pointer")
 	}
 	bmClearAtomic(pinBits, (addr-heapBase)>>granuleShift)
+	rcBlockDirty((addr - heapBase) >> blockShift) // no decrement will tell the next count-only sweep
 	gcLock.Unlock()
 }
 
@@ -752,11 +755,18 @@ func runGC() (freeBytes uintptr) {
 	phaseStart()
 	globalAlloc = task.GCAlloc{}
 	ovfPtr, ovfLimit = 0, 0
-	memzero(lineMarks, heapBlocks*linesPerBlock)
 
 	// A full collection traces; a count-only one (-gc=lxr) lets the counts
 	// decide. Debug builds trace in both, to check the counts against the marks.
 	rcChooseKind()
+
+	// The line marks are rebuilt by the sweep. A count-only collection only sweeps
+	// the blocks that changed, so only their marks are cleared (rcSweepBlock).
+	if rcByCounts {
+		zeroYoungLineMarks()
+	} else {
+		memzero(lineMarks, heapBlocks*linesPerBlock)
+	}
 
 	gcMarkReachable() // stops the world, marks stacks and globals
 	phase(phaseRoots)
@@ -846,6 +856,7 @@ func finishThread(a *task.GCAlloc) {
 	a.Mallocs, a.RawBytes, a.Bytes = 0, 0, 0
 	a.Active = false
 	if a.Limit > a.HoleStart && isOnHeap(a.HoleStart) {
+		rcCheckHoleYoung((a.HoleStart - heapBase) >> blockShift)
 		for l := (a.HoleStart - heapBase) >> lineShift; l < (a.Limit-heapBase)>>lineShift; l++ {
 			*(*uint8)(unsafe.Add(lineMarks, l)) = 1
 		}
@@ -896,11 +907,16 @@ func sweep() (freeBytes uintptr) {
 			if rcByCounts {
 				freeBytes += rcSweepBlock(b)
 			} else {
-				freeBytes += sweepBlock(b)
+				freeBytes += rcFullSweepBlock(b)
 			}
 		}
 	}
 	if rcByCounts {
+		if gcVerify {
+			// Debug builds traced as well. The marks of the blocks that were not swept
+			// would make the next trace skip their objects as already visited.
+			memzero(markBits, (heapBlocks*granulesPerBlock+63)/64*8)
+		}
 		// Count-only: the statistics come from the RC epoch, free space is an
 		// estimate (the heap less the live bytes; line fragmentation is ignored).
 		liveBytes, liveObjects = savedBytes, savedObjects
@@ -1042,6 +1058,7 @@ func verifyHeap() {
 			if bmGet(markBits, s) {
 				runtimeFatal("gc verify: mark bit left set after sweep")
 			}
+			rcVerifySwept(s)
 			for l := (s - lo) >> (lineShift - granuleShift); l <= (e-lo)>>(lineShift-granuleShift); l++ {
 				if lineMark(b, l) == 0 {
 					runtimeFatal("gc verify: live object in a free line")
