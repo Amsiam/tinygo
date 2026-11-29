@@ -514,6 +514,7 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		if rcWorkPending() {
 			// The pending decrements may free enough: finish them and try again
 			// before collecting.
+			phaseLeftover() // a collection that follows waits for this too
 			rcFinishLazy()
 			continue
 		}
@@ -541,6 +542,7 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		}
 		runtimeFatal("out of memory")
 	}
+	phaseAllocated()
 
 	// Zero first, then register, as in the fast path. Unlike there, the zeroing
 	// happens under gcLock: this region is not covered by a thread's reserved

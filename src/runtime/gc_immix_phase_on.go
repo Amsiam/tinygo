@@ -12,16 +12,26 @@ package runtime
 var (
 	phaseTotal [phaseCount]int64 // nanoseconds
 	phaseCnts  [cntCount]uint64
-	phaseLeft  int64 // when the leftover lazy decrements started
+	phaseLeft  int64 // when the work the next pause waits for started, 0 if none
 	phaseBegin int64
 	phaseLast  int64
 	phaseGCs   uint64
 	phaseFulls uint64
 )
 
-// phaseLeftover runs before a collection finishes the lazy decrements the last one
-// left; their time is reported apart from the pause.
-func phaseLeftover() { phaseLeft = nanotime() }
+// phaseLeftover marks the start of finishing the pending lazy decrements, which the
+// next pause may wait for. A failed allocation finishes them and then may collect,
+// and a collection finishes them first; the pause line reports the time from the
+// first of the two to the pause as left_us, apart from the pause.
+func phaseLeftover() {
+	if phaseLeft == 0 {
+		phaseLeft = nanotime()
+	}
+}
+
+// phaseAllocated runs when a slow-path allocation found room: whatever it finished
+// first did not lead to a collection.
+func phaseAllocated() { phaseLeft = 0 }
 
 func phaseStart() {
 	phaseLast = nanotime()
@@ -47,6 +57,7 @@ func phaseEnd() {
 	}
 	print("gc pause: us=", (phaseLast-phaseBegin)/1000, " full=", full, " cause=", gcCauseNames[gcCause],
 		" left_us=", (phaseBegin-phaseLeft)/1000, "\n")
+	phaseLeft = 0
 	print("gc phases: n=", phaseGCs, " full=", phaseFulls)
 	var total int64
 	for i, name := range [...]string{"roots", "mark", "eroots", "elog", "edec", "fin", "threads", "sweep", "eend", "resume", "logscan", "promote", "drain"} {
