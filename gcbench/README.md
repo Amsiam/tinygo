@@ -233,6 +233,10 @@ one session; full tables in `results/eval46-summary.md`, raw data in
 `results/eval46-raw.csv`. The immix column is re-measured in this session, so compare
 within the table.
 
+**Correction, added later:** the lazy-sweep column and `results/eval46-*` were
+measured with a use-after-free that `a80b5b70` introduced and `24792441` fixed. All
+release runs passed with matching checksums. I have not re-measured them with the fix.
+
 Runtime (ms):
 
 | benchmark | immix | lxr, block sweep (4.5) | lxr, lazy sweep |
@@ -285,6 +289,11 @@ session. Each of 10 rounds ran all four benchmarks under immix, under `-gc=lxr` 
 the commit before S1 (built by the same compiler with `TINYGOROOT` pointing at that
 commit's `src/`) and under `-gc=lxr` with S1, rotating the order. Full tables in
 `results/eval-s1-summary.md`, raw data in `results/eval-s1-raw.csv`.
+
+**Correction, added later:** both `-gc=lxr` variants in this section, including the
+Table 7 figures below, ran with a use-after-free that `a80b5b70` introduced and
+`24792441` fixed. All release runs passed with matching checksums. I have not
+re-measured them with the fix.
 
 Runtime (ms):
 
@@ -349,3 +358,64 @@ still run inside the pause here (stages S3 and S4).
 Block visits of count-only collections under S1 (young / only dirty / still stale /
 left alone): bintrees 74.7 / 2.3 / 0.0 / 23.0%, mapcache 99.7 / 0.3 / 0.0 / 0.0%,
 jsonloop 100 / 0 / 0 / 0%, prodcons 93.8 / 6.2 / 0.0 / 0.0%.
+
+## After the survival trigger (step S2)
+
+`-gc=lxr` now also starts a collection before the expected survivors make the pause
+long: LXR's survival threshold with its decay predictor (section 3.2.1;
+`src/runtime/gc_immix_trigger.go`, `../../DESIGN.md` section 14.6). The paper uses
+128 MB. To choose a value, I compared 1, 2, 4, 8 and 128 MiB with immix and with
+`-gc=lxr` before S2 (commit `b89a463b`).
+
+Method: as for S1, all variants interleaved in one session, rotating the order: 10
+rounds of release builds, then 5 rounds of `-tags=gcphases` builds for the pauses as
+the runtime measures them (without the probe's initial `runtime.GC()`). Each
+threshold was built from a copy of the sources with `rcSurvivalThreshold` changed.
+Full tables in `results/eval-s2-summary.md` and `results/eval-s2-pauses.md`, raw data
+of the release runs in `results/eval-s2-raw.csv`. All runs passed; each program gave
+one checksum in all 70 release runs.
+
+The rule, written before the runs: a value qualifies only if on every program its mean
+runtime is at most 5% above before S2, and its mean p95 pause at most 10% above (or
+less than 0.1 ms above). Of those, the shortest mapcache p95 pause wins (values within
+10% count as equal, the larger one wins). If none shortens it by 10%, the default
+stays 128 MB.
+
+**Result: the default stays 128 MB.** Every smaller value breaks the runtime limit on
+mapcache, and 1 and 2 MiB break it on bintrees too.
+
+| mapcache | immix | before S2 | 1 MiB | 2 MiB | 4 MiB | 8 MiB | 128 MiB |
+|---|---|---|---|---|---|---|---|
+| runtime (ms) | 1021 ± 32 | 1413 ± 43 | 3899 ± 51 | 2761 ± 233 | 2024 ± 43 | 1660 ± 76 | 1426 ± 48 |
+| collections | 35 | 36 | 574 | 280 | 136 | 64 | 36 |
+| pause p95 (ms) | | 10.21 | 1.85 | 2.63 | 4.19 | 7.20 | 11.68 |
+| pause max (ms) | | 18.85 | 7.48 | 9.63 | 6.96 | 14.22 | 18.78 |
+| total pause (ms) | | 280 | 909 | 609 | 441 | 354 | 287 |
+
+| bintrees | immix | before S2 | 1 MiB | 2 MiB | 4 MiB | 8 MiB | 128 MiB |
+|---|---|---|---|---|---|---|---|
+| runtime (ms) | 1150 ± 23 | 718 ± 26 | 1213 ± 33 | 949 ± 48 | 738 ± 32 | 735 ± 25 | 734 ± 9 |
+
+jsonloop and prodcons run within 3.3% of before S2 at every value, and their p95
+pauses are about the same or shorter. No value raises mean peak RSS by more than
+0.1 MiB.
+
+* **At 128 MB the trigger starts no collection** in these programs, whose heaps are
+  far smaller: the collection counts are those before S2. At the default, S2 changes
+  nothing for programs of this size.
+* **Smaller values do shorten mapcache's pauses** (p95: 8 MiB 29% shorter, 4 MiB 59%,
+  1 MiB 82%), but the program slows down by more than the extra pause time: at 4 MiB
+  the total pause time rose by about 160 ms and the runtime by about 610 ms. The two
+  come from different builds and runs, so compare them only roughly. I did not profile
+  where the rest goes.
+* **bintrees at 1 MiB** promotes 7.9 million objects instead of 2.0 million. With
+  shorter epochs fewer objects die before their first collection, which raises the
+  predicted survival rate and so shortens the next epochs: the feedback the design
+  listed as a risk.
+* **The pause limit was too tight for 5 runs.** By it, even 128 MiB fails on mapcache
+  (p95 11.68 against 10.21 ms). A re-run of just those two builds, 20 interleaved runs
+  each, gave 11.41 ± 1.86 ms with S2 and 12.44 ± 1.67 ms before it, with total pause
+  times of 288 and 291 ms. Two groups of 5 runs of the same build differ by more than
+  10% in mean p95 in 25% to 36% of random splits. This decided nothing, since every
+  smaller value failed on runtime.
+* Full collections change only on mapcache: 4 instead of 3 at 1 and 2 MiB.
