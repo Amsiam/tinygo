@@ -2,33 +2,35 @@
 
 package runtime
 
-// Field-logging write barrier for the Immix collector (-tags=gcbarrier).
+// Field-logging write barrier for the Immix collector (-gc=lxr, or
+// -gc=immix -tags=gcbarrier).
 //
 // Reference: Zhao, Blackburn, McKinley, "Low-Latency, High-Throughput Garbage
-// Collection" (LXR), PLDI 2022, section 3.2 (coalescing reference counting with
+// Collection" (LXR), PLDI 2022, section 3.4 (coalescing reference counting with
 // a field-logging barrier).
 //
 // The compiler (transform/writebarrier.go) calls gcWriteBarrier(addr) before
-// every store of a pointer into possibly-heap memory. There is one "unlogged"
-// bit per pointer-sized word of the heap. The first time an unlogged field is
-// written in an epoch (the time between two collections), the slow path clears
-// the bit and records {field address, old value} in the log. The collector can
-// then decrement the old referent and, at the next pause, read the field's new
-// value from its address (coalescing: later writes to the field cost nothing).
+// every store of a pointer into possibly-heap memory, and gcBulkWriteBarrier
+// before the copies and clears of memory that may hold pointers. There is one
+// "unlogged" bit per pointer-sized word of the heap. The first time an unlogged
+// field is written in an epoch (the time between two collections), the slow path
+// clears the bit and records {field address, old value} in the log. At the next
+// pause the collector decrements the old referent and reads the field's new value
+// from its address (coalescing: later writes to the field cost nothing).
 //
 // Which fields are unlogged: at every collection the fields of all surviving
 // (mature) objects that can hold pointers are marked unlogged. Objects allocated
 // since the last collection are "young": their bits are clear, so initialising
 // stores need no logging (LXR calls these implicitly dead if never referenced).
 //
-// In this milestone nothing consumes the log yet (there is no reference
-// counting): the log is emptied at every collection. That is exactly what is
-// needed to measure the barrier's own cost with the collector otherwise
+// -gc=lxr's reference counting (gc_immix_rc.go) consumes the log at every
+// collection. With -gc=immix -tags=gcbarrier nothing does: the log is only
+// emptied, which measures the barrier's own cost with the collector otherwise
 // unchanged.
 //
-// Known limitations, listed in DESIGN.md: a thread stopped by the collector's
-// signal between the barrier and its store (M5), two threads racing on one
-// field, and stores made by the runtime itself (bulk barriers, next step).
+// A thread stopped by the collector between a barrier and its store is handled
+// below ("The barrier/store race"). Not handled: two threads racing on one
+// field, which is a data race in Go.
 
 import (
 	"internal/task"
@@ -287,8 +289,9 @@ func unloggedClearAtomic(lo, hi uintptr) {
 	}
 }
 
-// barrierEpochEnd runs at the end of every collection, world stopped. Nothing
-// consumes the log yet, so it is simply emptied.
+// barrierEpochEnd runs at the end of every collection, world stopped. With
+// -gc=lxr the RC epoch has consumed the log by then, so it is simply emptied,
+// and the pending stores of stopped threads are logged for the next epoch.
 func barrierEpochEnd() {
 	slow := atomic.LoadUint64(&barrierSlowN)
 	atomic.AddUint64(&barrierSlowAll, slow)
