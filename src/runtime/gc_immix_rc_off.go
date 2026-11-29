@@ -7,7 +7,15 @@ package runtime
 const gcRC = false
 
 // No count-only collections: every collection traces.
-const rcByCounts, rcTraceOff = false, false
+const rcByCounts, rcTraceOff, rcLazy = false, false, false
+
+// No lazy decrements.
+func rcWorkPending() bool             { return false }
+func rcLazyBatch()                    {}
+func rcFinishLazy()                   {}
+func rcGrowAfterGC(freeBytes uintptr) { growAfterGC(freeBytes) }
+func rcKeepMarks()                    {}
+func rcSweepForVerify() bool          { return false }
 
 func initRC()                {}
 func rcRecordRoot(s uintptr) {}

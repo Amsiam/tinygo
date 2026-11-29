@@ -16,7 +16,7 @@ const (
 	phaseResume            // resume the world
 	phaseLogScan           // RC: the loop over the log entries
 	phasePromote           // RC: scanning the fields of promoted objects
-	phaseDrain             // RC: apply the queued decrements, including deaths
+	phaseDrain             // RC: apply the queued decrements in the pause (lazy ones come after it)
 	phaseCount
 )
 

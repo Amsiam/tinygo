@@ -47,13 +47,14 @@ type barrierEntry struct {
 }
 
 var (
-	unloggedBits   unsafe.Pointer // one bit per pointer-sized word of the heap
-	gcHeapSpan     uintptr        // size in bytes of the usable heap, for the fast path
-	barrierLog     unsafe.Pointer // []barrierEntry
-	barrierLogCap  uint64         // entries the log can hold (see initBarrier)
-	barrierTop     uint64         // next free log entry (atomic)
-	barrierSlowN   uint64         // slow path executions in the current epoch (atomic)
-	barrierSlowAll uint64         // slow path executions since start (atomic)
+	unloggedBits     unsafe.Pointer // one bit per pointer-sized word of the heap
+	gcHeapSpan       uintptr        // size in bytes of the usable heap, for the fast path
+	barrierLog       unsafe.Pointer // []barrierEntry
+	barrierLogCap    uint64         // entries the log can hold (see initBarrier)
+	barrierTop       uint64         // next free log entry (atomic)
+	barrierPrelogged uintptr        // entries the last pre-log appended, the first of the log
+	barrierSlowN     uint64         // slow path executions in the current epoch (atomic)
+	barrierSlowAll   uint64         // slow path executions since start (atomic)
 )
 
 func initBarrier() {
@@ -121,13 +122,18 @@ func barrierLogWord(i uintptr) {
 	task.LeaveNoStop(ta)
 }
 
+// barrierEntryAt returns entry i of the log.
+func barrierEntryAt(i uintptr) *barrierEntry {
+	return (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
+}
+
 // barrierAppend adds an entry to the log.
 func barrierAppend(addr, old uintptr) {
 	n := atomic.AddUint64(&barrierTop, 1) - 1
 	if n >= barrierLogCap {
 		runtimeFatal("gc: write barrier log overflow")
 	}
-	e := (*barrierEntry)(unsafe.Add(barrierLog, uintptr(n)*unsafe.Sizeof(barrierEntry{})))
+	e := barrierEntryAt(uintptr(n))
 	e.addr = addr
 	e.old = old
 	atomic.AddUint64(&barrierSlowN, 1)
@@ -303,6 +309,7 @@ func barrierEpochEnd() {
 	// The stores that threads were in the middle of must be logged in the epoch
 	// that starts now, before the checker takes its snapshot.
 	barrierPrelog()
+	barrierPrelogged = uintptr(atomic.LoadUint64(&barrierTop))
 	if gcCheck {
 		barrierSnapshot()
 	}
@@ -326,7 +333,9 @@ func barrierEpochEnd() {
 // cancel. A field is only touched if its bit would otherwise be unlogged, so
 // young objects, non-pointer words and dead objects cost nothing: every unlogged
 // bit lies in a live object (a death clears its object's bits, and -tags=gcdebug
-// checks this after every collection, see rcVerifyUnlogged).
+// checks this after every collection, see rcVerifyUnlogged). With -gc=lxr, a
+// pre-logged object may still die before the next collection, in lazy work; that
+// collection drops its entries (rcDropStalePrelogs).
 var (
 	gcPendingAddr uintptr // thread-local (the pass marks it): field range of this thread's latest barrier
 	gcPendingSize uintptr // thread-local

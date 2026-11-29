@@ -427,17 +427,26 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 	}
 
 	a := task.CurrentGCAlloc()
-	forceGC := false
+	forceGC, visit := false, false
 	if a != nil && rounded <= maxSmallSize {
 		if gcStressInterval != 0 {
 			a.Stress++
 			if a.Stress >= gcStressInterval {
 				a.Stress = 0
 				forceGC = true
+			} else if a.Stress == gcStressInterval/2 && rcLazy {
+				// Halfway to the next forced collection, while lazy decrements
+				// (-gc=lxr) are pending, one allocation takes the slow path too,
+				// so that a batch runs between the program's writes. More visits,
+				// or visits with nothing pending, make the threads of a program
+				// that collects all the time crawl: they queue for gcLock, which
+				// is not fair. (rcLazy is read without gcLock: a stale value only
+				// moves a visit.)
+				visit = true
 			}
 		}
 		// Fast path: bump allocation in this thread's hole, no lock.
-		if p := a.Ptr; !forceGC && p+rounded <= a.Limit {
+		if p := a.Ptr; !forceGC && !visit && p+rounded <= a.Limit {
 			a.Ptr = p + rounded
 			a.Mallocs++
 			a.RawBytes += uint64(size)
@@ -486,8 +495,12 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		// the pause long (gc_immix_trigger.go). Then make room as after a full
 		// heap; if the allocation still fails, the next step is the trace.
 		gcCause = causeSurvival
-		growAfterGC(runGC())
+		rcGrowAfterGC(runGC())
 		ranGC = true
+	} else if !forceGC {
+		// -gc=lxr applies a share of the last collection's decrements on each
+		// visit (lazy decrements).
+		rcLazyBatch()
 	}
 	for {
 		if rounded <= maxSmallSize {
@@ -498,11 +511,17 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		if addr != 0 {
 			break
 		}
+		if rcWorkPending() {
+			// The pending decrements may free enough: finish them and try again
+			// before collecting.
+			rcFinishLazy()
+			continue
+		}
 		if !ranGC {
 			gcCause = causeHeap
 			freeBytes := runGC()
 			ranGC = true
-			growAfterGC(freeBytes)
+			rcGrowAfterGC(freeBytes)
 			continue
 		}
 		if gcRC && !ranFull {
@@ -789,6 +808,13 @@ func waitForFinalizers() {
 // The world stays stopped until the sweep is done: threads allocate without
 // the lock, so letting them run would race with the sweep on the bitmaps.
 func runGC() (freeBytes uintptr) {
+	// -gc=lxr first finishes the decrements the last collection left, while the
+	// other threads still run: only the root scan must not see an object that is
+	// about to die. Only then is the kind of this collection chosen, so that the
+	// policy sees exact numbers.
+	phaseLeftover()
+	rcFinishLazy()
+
 	// The global allocator and the overflow block are abandoned; the sweep
 	// recomputes which of their lines are really in use.
 	phaseStart()
@@ -833,6 +859,9 @@ func runGC() (freeBytes uintptr) {
 			verifyMarked()
 		}
 	}
+	if gcVerify && rcByCounts {
+		rcKeepMarks()
+	}
 	phase(phaseMark)
 	// Barrier coverage checker: the bits and the shadow describe the epoch that
 	// is ending. It must run before the RC epoch, which sets bits of its own for
@@ -874,10 +903,10 @@ func runGC() (freeBytes uintptr) {
 		rcVerifyUnlogged() // before any lazy sweep below hides what it looks for
 
 		// verifyHeap looks at swept blocks. After a count-only collection most are
-		// not, so every fourth one sweeps them all first; the others stay lazy, which
-		// lets the count verifier (rcVerify, which needs no sweep) and the stress
-		// tests run the allocator's lazy sweeping for real.
-		if !rcByCounts || gcNumGC%4 == 0 {
+		// not, so every fourth one sweeps them all first (rcSweepForVerify); the
+		// others stay lazy, which lets the count verifier (rcVerify, which needs no
+		// sweep) and the stress tests run lazy sweeping and lazy decrements for real.
+		if !rcByCounts || rcSweepForVerify() {
 			if rcByCounts {
 				sweepAllStale()
 			}
@@ -886,7 +915,7 @@ func runGC() (freeBytes uintptr) {
 	}
 	if gcStats {
 		print("gc: n=", gcNumGC, " full=", !rcByCounts, " why=", rcWhy, " live=", uint(liveBytes), " objects=", uint(liveObjects),
-			" free=", uint(freeBytes), " heap=", uint(heapBlocks<<blockShift), " cause=", gcCauseNames[gcCause], "\n")
+			" free=", uint(freeBytes), " heap=", uint(heapBlocks<<blockShift), " cause=", gcCauseNames[gcCause], " lazy=", rcLazy, "\n")
 	}
 	if gcBarrier {
 		barrierEpochEnd()
@@ -976,12 +1005,18 @@ func sweep() (freeBytes uintptr) {
 		// Count-only: the statistics come from the RC epoch, free space is an
 		// estimate (the heap less the live bytes; line fragmentation is ignored).
 		liveBytes, liveObjects = savedBytes, savedObjects
-		freeBytes = 0
-		if total := uint64(heapBlocks) << blockShift; total > liveBytes {
-			freeBytes = uintptr(total - liveBytes)
-		}
+		freeBytes = freeEstimate()
 	}
 	return freeBytes
+}
+
+// freeEstimate is the free space as a collection that frees by counts sees it: the
+// heap less the live bytes (line fragmentation is ignored).
+func freeEstimate() uintptr {
+	if total := uint64(heapBlocks) << blockShift; total > liveBytes {
+		return uintptr(total - liveBytes)
+	}
+	return 0
 }
 
 // sweepBlock handles a block of small and medium objects. It returns the

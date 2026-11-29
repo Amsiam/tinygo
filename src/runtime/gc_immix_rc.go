@@ -20,11 +20,14 @@ package runtime
 //     their fields get counted.
 //  2. a count-only collection re-arms the barrier bits of the logged fields.
 //  3. decrements: the roots of the previous epoch (deferral) and the old value
-//     of every logged field go on the decrement queue, which is then emptied. An
-//     object whose count reaches 0 is dead (rcDeath): its references join the
-//     queue, and in a count-only collection it is hidden at once.
+//     of every logged field go on the decrement queue. An object whose count
+//     reaches 0 is dead (rcDeath): its references join the queue. A full
+//     collection empties the queue in the pause. A count-only one leaves it for
+//     after the pause ("lazy decrements", see below), and hides each object as
+//     it dies.
 //  4. verification (-tags=gcdebug): the counts are recomputed from the heap and
-//     compared with the table (rcVerify).
+//     compared with the table (rcVerify). It needs the queue empty, so a debug
+//     build empties it in the pause in every other count-only collection too.
 //  5. in a full collection, after finalizers (rcAfterFinalizers): objects the
 //     trace is about to free give back the references they held; objects the
 //     finalizer pass resurrected get a sticky count (DESIGN.md D3).
@@ -38,6 +41,24 @@ package runtime
 // The counted state after an epoch is: count(o) = number of distinct-root hits
 // of o in this epoch + number of pointer fields, in objects with a nonzero
 // count, that point into o. Stuck counts (rcSticky) are exempt from the comparison.
+//
+// Lazy decrements (step S3.1, DESIGN.md section 14.7; LXR section 3.2.1). After a
+// count-only collection, each visit of the allocation slow path applies a batch of
+// the queued decrements; the next collection finishes what is left before it stops
+// the world, and so does an allocation that finds no room. When the queue is empty,
+// the blocks where only deaths changed something are left to be swept again, and
+// the heap grows as it would have after the pause (rcLazyDone). Five ordering
+// rules keep this safe:
+//
+//	R1  a collection's decrements all finish before the next root scan, so that the
+//	    scan cannot record an object that is about to die;
+//	R2  a dead object is hidden at once (the fast conservative paper clears the
+//	    object map bit when a count falls to 0, section 3.3), so that no stale
+//	    pointer on a stack brings it back;
+//	R3  what a dead object refers to is queued before its memory can be reused;
+//	R4  the logged fields are re-armed before any death in the same pause;
+//	R5  entries the last pause pre-logged for objects that have died since are
+//	    dropped before any increment (rcDropStalePrelogs).
 //
 // Known deviation from DESIGN.md section 3: when the pause pre-logs a pending
 // store that had already happened, the value the store replaced is never
@@ -107,6 +128,14 @@ var (
 	decCap uintptr        // entries it can hold (see initRC)
 	decN   uintptr
 
+	rcLazy         bool           // decrements are left from the last collection
+	rcLazyEpoch    bool           // this collection leaves its decrements for after the pause
+	rcGrowPending  bool           // ... and the heap growth that follows it
+	rcCopiedWords  uint64         // words of dead objects whose references were queued
+	rcCountOnlyN   uint64         // collections that freed by counts
+	rcPauseMarks   unsafe.Pointer // debug builds: the marks of the last collection (rcKeepMarks)
+	rcStalePrelogs uint64         // pre-logged entries dropped (R5)
+
 	rcLenient    bool // a pre-log happened: over-counts are expected
 	rcOverCounts uint64
 	rcLogDone    uintptr // log entries below this index were processed by rcEpoch
@@ -124,6 +153,9 @@ var (
 	// verifier's recomputation, so it is only filled with gcVerify).
 	rcKeepSticky, rcKeepUnknown, rcKeepOver, rcKeepOther uint64
 )
+
+// rcBatchBudget is the work of one batch of lazy decrements (rcDrainDecrements).
+var rcBatchBudget uint64 = gcLazyBudget
 
 func initRC() {
 	bytes := rcTableBytes()
@@ -149,6 +181,9 @@ func initRC() {
 	// always enough.
 	decCap = maxBlocks * blockSize / 8 * 5 / 2
 	decQ = reserve(decCap * 8)
+	if gcVerify {
+		rcPauseMarks = reserve((maxBlocks*granulesPerBlock + 63) / 64 * 8)
+	}
 	blockFlags = reserve(maxBlocks)
 }
 
@@ -293,9 +328,10 @@ func rcDeath(s uintptr) {
 		rcQueueReferents(s, e)
 	}
 	if rcByCounts && !bmGet(pinBits, s) {
-		if gcVerify && bmGet(markBits, s) {
-			// The debug trace of this collection reached it, so something still
-			// refers to it. Once it is hidden, rcVerify cannot see it anymore.
+		if gcVerify && bmGet(rcPauseMarks, s) {
+			// The debug trace of the last collection reached it, so something
+			// still referred to it then, and nothing has dropped that reference
+			// since. Once it is hidden, rcVerify cannot see it anymore.
 			println("gc rc verify: a reachable object's count reached 0: object", heapBase+s<<granuleShift,
 				"layout id", uint(*(*uint16)(unsafe.Add(layoutIDs, s*2))))
 			runtimeFatal("gc rc verify: freeing a reachable object")
@@ -309,6 +345,7 @@ func rcDeath(s uintptr) {
 func rcQueueReferents(s, e uintptr) {
 	base := heapBase + s<<granuleShift
 	n := (e + 1 - s) * 2
+	rcCopiedWords += uint64(n)
 	cnt(cntWords, uint64(n))
 	for k := uintptr(0); k < n; k++ {
 		if !wordIsPointer(s, k) {
@@ -322,8 +359,8 @@ func rcQueueReferents(s, e uintptr) {
 }
 
 // rcHide removes the dead object at granules [s, e] from the side metadata. Its
-// neighbours share the bitmap words, and from step S3.1 on, threads allocate and
-// run barriers while objects die, so every clear is atomic.
+// neighbours share the bitmap words, and in lazy work threads allocate and run
+// barriers while objects die, so every clear is atomic.
 func rcHide(s, e uintptr, noscan bool) {
 	bmClearAtomic(startBits, s)
 	bmClearAtomic(endBits, e)
@@ -392,19 +429,28 @@ func rcDrainPromote() {
 	}
 }
 
-// rcDrainDecrements applies every queued decrement, including those of the objects
-// that die on the way.
-func rcDrainDecrements() {
-	for decN != 0 {
+// rcAllWork is the budget that empties the queue.
+const rcAllWork = ^uint64(0)
+
+// rcDrainDecrements applies queued decrements, including those of the objects that
+// die on the way, until the queue is empty or about budget units of work are done:
+// one per decrement, and one per 8 words a dying object's references are queued
+// from.
+func rcDrainDecrements(budget uint64) {
+	done, copied := uint64(0), rcCopiedWords
+	for decN != 0 && done+(rcCopiedWords-copied)/8 < budget {
 		decN--
 		if t, ok := findObject(*(*uintptr)(unsafe.Add(decQ, decN*8))); ok {
 			rcDec(t)
 		}
+		done++
 	}
 }
 
 // rcEpoch runs after marking, world stopped. See the header comment.
 func rcEpoch() {
+	rcDropStalePrelogs() // R5: before any increment
+
 	for i := uintptr(0); i < rootCurN; i++ {
 		s := *(*uintptr)(unsafe.Add(rootCur, i*8))
 		bmClear(rootBits, s)
@@ -428,10 +474,16 @@ func rcEpoch() {
 	}
 	rcQueueOldValues(0, rcLogDone)
 	phase(phaseEpochDec)
-	rcDrainDecrements()
+	if rcLazyEpoch {
+		// Applied after the world runs again, by allocation slow paths and, at
+		// the latest, at the start of the next collection.
+		rcLazy = decN != 0
+	} else {
+		rcDrainDecrements(rcAllWork)
+	}
 	phase(phaseDrain)
 
-	if gcVerify {
+	if gcVerify && !rcLazyEpoch {
 		rcVerify()
 	}
 	// This epoch's roots are decremented in the next one.
@@ -448,7 +500,7 @@ func rcAfterFinalizers() {
 	late := rcLogDone
 	rcLogDone = rcLogProcess(late)
 	rcQueueOldValues(late, rcLogDone)
-	rcDrainDecrements()
+	rcDrainDecrements(rcAllWork)
 	// Objects the sweep will free give back the references they hold, so the
 	// counts of the objects that survive stay exact.
 	for s, ok := bmNext(startBits, 0, last); ok; s, ok = bmNext(startBits, s+1, last) {
@@ -483,7 +535,7 @@ func rcAfterFinalizers() {
 			break
 		}
 	}
-	rcDrainDecrements()
+	rcDrainDecrements(rcAllWork)
 	if gcStats {
 		println("gc rc: trace freed", uint(rcFreeObjs), "objects", uint(rcFreeBytes), "bytes with count 0;",
 			uint(rcKeepObjs), "objects", uint(rcKeepBytes), "bytes with a count above 0 (cumulative)")
@@ -556,7 +608,8 @@ func rcVerify() {
 		bad++
 	}
 	if gcStats {
-		println("gc rc: promoted", uint(rcPromoted), "died", uint(rcDied), "over-counts", uint(rcOverCounts), "roots", uint(rootCurN))
+		println("gc rc: promoted", uint(rcPromoted), "died", uint(rcDied), "over-counts", uint(rcOverCounts), "roots", uint(rootCurN),
+			"stale pre-logs dropped", uint(rcStalePrelogs))
 	}
 	if bad != 0 {
 		runtimeFatal("gc: reference count verification failed")
@@ -587,7 +640,7 @@ func rcLogProcess(from uintptr) uintptr {
 	end := uintptr(barrierTop)
 	cnt(cntEntries, uint64(end-from))
 	for i := from; i < end; i++ {
-		ent := (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
+		ent := barrierEntryAt(i)
 		if t, ok := findObject(*(*uintptr)(unsafe.Pointer(ent.addr))); ok {
 			rcInc(t)
 		}
@@ -602,7 +655,7 @@ func rcLogProcess(from uintptr) uintptr {
 // [from, to). The log is emptied at the end of the pause; the queue keeps them.
 func rcQueueOldValues(from, to uintptr) {
 	for i := from; i < to; i++ {
-		ent := (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
+		ent := barrierEntryAt(i)
 		if isOnHeap(ent.old) {
 			rcQueueDec(ent.old)
 		}
@@ -679,9 +732,15 @@ func rcChooseKind() {
 	rcWhy = why
 	rcByCounts = why == ""
 	rcTraceOff = rcByCounts && !gcVerify
-	if !rcByCounts {
+	if rcByCounts {
+		rcCountOnlyN++
+	} else {
 		rcFullsTotal++
 	}
+	// A full collection needs exact counts before it sweeps. A debug build keeps
+	// every other count-only collection's decrements in the pause too, so that it
+	// can verify the counts.
+	rcLazyEpoch = rcByCounts && (!gcVerify || rcCountOnlyN%2 == 1)
 }
 
 // rcAfterSweep runs at the end of every collection, after the sweep.
@@ -822,19 +881,132 @@ func sweepKeep(b, s uintptr) {
 // logged in the epoch that is ending (their unlogged bit is clear) get it back here.
 //
 // It does not ask whether the entry's object is alive, because it is: the program
-// only stores into objects it can reach, and nothing has died since the previous
-// collection. An entry exists only for a word whose bit was armed, which makes it a
-// pointer word. An object that dies below has its bits cleared again (rcHide).
+// only stores into objects it can reach, none of which has died since the previous
+// collection, and the pre-logged entries of objects that have are dropped (R5). An
+// entry exists only for a word whose bit was armed, which makes it a pointer word.
+// An object that dies after this has its bits cleared again (rcHide).
 // Asking findObject here would be slow anyway: a field inside a large object (a big
 // map bucket array) makes it walk back over every block of the object, which cost
 // 4.5 s over a mapcache run.
 func rcRearmLogged() {
 	end := uintptr(barrierTop)
 	for i := uintptr(0); i < end; i++ {
-		ent := (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
-		bmSet(unloggedBits, (ent.addr-heapBase)>>3)
+		bmSet(unloggedBits, (barrierEntryAt(i).addr-heapBase)>>3)
 	}
 }
+
+// rcDropStalePrelogs removes from the log the pre-logged entries whose object has
+// died since (R5). The last pause pre-logged fields of objects that were alive then.
+// One that has died since, in lazy work, gave back what its fields held when it
+// died, and its memory may hold new objects by now: the entry would increment
+// whatever they hold there and decrement the old value a second time. Only
+// pre-logged entries can be stale: the program only stores into objects it could
+// reach at that pause, or new ones, and neither can have died. It runs before any
+// increment, while a count of 0 still means that no counted object holds the field.
+func rcDropStalePrelogs() {
+	n, top := barrierPrelogged, uintptr(barrierTop)
+	var lo, hi uintptr // granules [lo, hi) of the live object found last
+	for i := uintptr(0); i < n; {
+		addr := barrierEntryAt(i).addr
+		if g := (addr - heapBase) >> granuleShift; g < lo || g >= hi {
+			// A pre-logged range can be long and lie in a large object, whose
+			// start findObject reaches block by block: look it up once.
+			s, ok := findObject(addr)
+			if !ok || rcGet(rcTable, s) == 0 {
+				// Drop entry i: the last pre-logged entry takes its place, and
+				// the last entry of the log takes that one's.
+				n--
+				top--
+				*barrierEntryAt(i) = *barrierEntryAt(n)
+				*barrierEntryAt(n) = *barrierEntryAt(top)
+				rcStalePrelogs++
+				continue
+			}
+			e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+			lo, hi = s, e+1
+		}
+		i++
+	}
+	barrierPrelogged = n
+	barrierTop = uint64(top)
+}
+
+// ---------------------------------------------------------------------------
+// Lazy decrements (step S3.1).
+
+// rcWorkPending reports whether decrements of the last collection are still queued.
+// gcLock is held, as for the rest of this section.
+func rcWorkPending() bool { return rcLazy }
+
+// rcLazyBatch applies a share of them. The allocation slow path calls it on each
+// visit.
+func rcLazyBatch() {
+	if rcLazy {
+		rcLazyWork(rcBatchBudget)
+	}
+}
+
+// rcFinishLazy applies all of them.
+func rcFinishLazy() {
+	if rcLazy {
+		rcLazyWork(rcAllWork)
+	}
+}
+
+func rcLazyWork(budget uint64) {
+	rcDrainDecrements(budget)
+	if decN == 0 {
+		rcLazyDone()
+	}
+}
+
+// rcLazyDone runs when the lazy decrements are done. A dirty block that nothing was
+// allocated into since the collection still has the line marks of the sweep before
+// the deaths: it is left to be swept lazily again, as LXR sweeps the blocks that
+// received a decrement once they are all done (section 3.3.1). The allocator starts
+// over, to find what the deaths freed, and the heap grows if the collection asked
+// for it.
+func rcLazyDone() {
+	rcLazy = false
+	for b := uintptr(0); b < heapBlocks; b++ {
+		if blockFlagsOf(b) == flagDirty {
+			if gcVerify && blockStateOf(b) == blockInUse {
+				runtimeFatal("gc verify: block in use without the young flag")
+			}
+			memzero(unsafe.Add(lineMarks, b*linesPerBlock), linesPerBlock)
+			setBlockFlags(b, 0)
+			setBlockState(b, blockStale)
+		}
+	}
+	recycleCursor, freeCursor = 0, 0
+	if rcGrowPending {
+		rcGrowPending = false
+		growAfterGC(freeEstimate())
+	}
+}
+
+// rcGrowAfterGC applies the growth rule after a collection: now, or, if the
+// collection left decrements for later, when they are done, so that it counts what
+// they free.
+func rcGrowAfterGC(freeBytes uintptr) {
+	if rcLazy {
+		rcGrowPending = true
+		return
+	}
+	growAfterGC(freeBytes)
+}
+
+// rcKeepMarks copies the marks of a debug build's trace for the check at death
+// (rcDeath): lazy work kills after the sweep has cleared them.
+func rcKeepMarks() {
+	memmove(rcPauseMarks, markBits, (heapBlocks*granulesPerBlock+63)/64*8)
+}
+
+// rcSweepForVerify reports whether a debug build sweeps every stale block and
+// verifies the heap after this collection that frees by counts: every fourth one,
+// which keeps its decrements in the pause. The others leave their stale blocks to
+// meet the lazy decrements.
+func rcSweepForVerify() bool { return rcCountOnlyN%4 == 0 }
 
 // ---------------------------------------------------------------------------
 // Lazy sweeping (step 4.6, DESIGN.md section 13).
