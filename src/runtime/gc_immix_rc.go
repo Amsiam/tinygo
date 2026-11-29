@@ -720,12 +720,15 @@ func sweepKeep(b, s uintptr) {
 //
 // It sets the bit of every entry without asking whether the object is still alive.
 // An entry exists only for a word whose bit was armed, which makes it a pointer
-// word, so setting it is always right for a live object. For a dead object it is
-// harmless: the sweep clears the bits of dead objects afterwards (the per-object
-// sweep and the large-object sweep in this pause, the lazy sweep when it reaches the
-// block). Asking findObject would be slow: a field inside a large object (a big map
-// bucket array) makes it walk back over every block of the object, which cost 4.5 s
-// over a mapcache run.
+// word, so setting it is always right for a live object. A dead object keeps the
+// bit until the sweep clears it: the per-object sweep and the large-object sweep in
+// this pause, but the lazy sweep only when it reaches the block. Until then nothing
+// may log the word again, because the object's death has already decremented the
+// value it holds. Mutators cannot reach the object, and the pre-log at the end of
+// the pause skips it (deadUnswept in gc_immix_barrier.go; without that, referenced
+// objects were freed). Asking findObject here instead would be slow: a field inside
+// a large object (a big map bucket array) makes it walk back over every block of
+// the object, which cost 4.5 s over a mapcache run.
 func rcRearmLogged() {
 	end := uintptr(barrierTop)
 	for i := uintptr(0); i < end; i++ {
