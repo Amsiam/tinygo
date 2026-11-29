@@ -344,7 +344,10 @@ func rcAfterFinalizers() {
 
 // rcVerify recomputes the counts from the heap and compares them with the table.
 func rcVerify() {
-	memzero(rcCheckTab, rcTableBytes())
+	// Only the part of the table that covers the current heap. The whole table covers
+	// the maximum heap size (51 MB for 1 GB), the heap never shrinks, and nothing past
+	// its end is ever written.
+	memzero(rcCheckTab, heapBlocks*rcBlockWords*8)
 	last := heapBlocks*granulesPerBlock - 1
 	for i := uintptr(0); i < rootCurN; i++ {
 		s := *(*uintptr)(unsafe.Add(rootCur, i*8))
