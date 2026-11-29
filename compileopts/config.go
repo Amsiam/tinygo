@@ -186,6 +186,15 @@ func (c *Config) NeedsWriteBarrier() bool {
 	return c.GC() == "lxr" || (c.GC() == "immix" && slices.Contains(c.Options.Tags, "gcbarrier"))
 }
 
+// KeepSlicesInBounds returns true if the compiler must not move the pointer of a
+// slice or a string past its backing memory: when the result has no capacity left,
+// it keeps the old pointer, as Go's own compiler does. -gc=lxr needs this, because
+// its reference counts would credit a pointer just past an object to whatever
+// object comes next.
+func (c *Config) KeepSlicesInBounds() bool {
+	return c.GC() == "lxr"
+}
+
 // NeedsStackObjects returns true if the compiler should insert stack objects
 // that can be traced by the garbage collector.
 func (c *Config) NeedsStackObjects() bool {

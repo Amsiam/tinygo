@@ -61,6 +61,7 @@ type Config struct {
 	MaxStackAlloc      uint64
 	NeedsStackObjects  bool
 	NeedsWriteBarrier  bool // declare runtime.gcWriteBarrier so the transform pass can call it
+	KeepSlicesInBounds bool // don't move a slice's pointer past its backing memory (sliceOffset)
 	Debug              bool // Whether to emit debug information in the LLVM module.
 	Nobounds           bool // Whether to skip bounds checks
 	PanicStrategy      string
@@ -2484,6 +2485,20 @@ func (b *builder) createBuiltin(argTypes []types.Type, argValues []llvm.Value, c
 	}
 }
 
+// sliceOffset returns the number of elements by which slicing moves a slice's or a
+// string's pointer: low, the first index. With KeepSlicesInBounds it is 0 when low
+// equals end, the capacity bound (max for slices and arrays, the length for
+// strings): the result has no capacity, and moving its pointer could take it just
+// past the backing memory, where another object may be. Go's own compiler does the
+// same. low and end must already be truncated to uintptr.
+func (b *builder) sliceOffset(low, end llvm.Value) llvm.Value {
+	if !b.KeepSlicesInBounds {
+		return low
+	}
+	noCapacity := b.CreateICmp(llvm.IntEQ, low, end, "slice.nocap")
+	return b.CreateSelect(noCapacity, llvm.ConstInt(low.Type(), 0, false), low, "slice.offset")
+}
+
 // createSliceClear zeroes all elements of the given slice value, like the
 // clear builtin does for slices.
 func (b *builder) createSliceClear(value llvm.Value, elemType types.Type) {
@@ -3230,6 +3245,9 @@ func (b *builder) createExpr(expr ssa.Value) (llvm.Value, error) {
 			}
 
 			sliceLen := b.CreateSub(high, low, "slice.len")
+			if b.KeepSlicesInBounds {
+				indices[1] = b.sliceOffset(low, max)
+			}
 			slicePtr := b.CreateInBoundsGEP(b.getLLVMType(arrayType), value, indices, "slice.ptr")
 			sliceCap := b.CreateSub(max, low, "slice.cap")
 
@@ -3269,7 +3287,7 @@ func (b *builder) createExpr(expr ssa.Value) (llvm.Value, error) {
 			}
 
 			ptrElemType := b.getLLVMType(typ.Elem())
-			newPtr := b.CreateInBoundsGEP(ptrElemType, oldPtr, []llvm.Value{low}, "")
+			newPtr := b.CreateInBoundsGEP(ptrElemType, oldPtr, []llvm.Value{b.sliceOffset(low, max)}, "")
 			newLen := b.CreateSub(high, low, "")
 			newCap := b.CreateSub(max, low, "")
 			slice := llvm.Undef(b.getLLVMType(expr.Type()))
@@ -3305,7 +3323,7 @@ func (b *builder) createExpr(expr ssa.Value) (llvm.Value, error) {
 				high = b.CreateTrunc(high, b.uintptrType, "")
 			}
 
-			newPtr := b.CreateInBoundsGEP(b.i8, oldPtr, []llvm.Value{low}, "")
+			newPtr := b.CreateInBoundsGEP(b.i8, oldPtr, []llvm.Value{b.sliceOffset(low, oldLen)}, "")
 			newLen := b.CreateSub(high, low, "")
 			str := llvm.Undef(b.getLLVMRuntimeType("_string"))
 			str = b.CreateInsertValue(str, newPtr, 0, "")
