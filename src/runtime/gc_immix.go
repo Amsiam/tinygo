@@ -118,7 +118,23 @@ var (
 	// gcForceFull makes the next collection a full one (a trace) even when the
 	// reference counts could reclaim on their own (-gc=lxr only; runGC clears it).
 	gcForceFull bool
+
+	// gcCause is why the next or current collection starts (statistics only;
+	// runGC resets it to causeCall).
+	gcCause uint8
 )
+
+// Why a collection started, as -tags=gcdebug and gcphases report it.
+const (
+	causeCall     = iota // runtime.GC() or finalizer pressure
+	causeStress          // the stress interval of -tags=gcdebug
+	causeHeap            // an allocation found no room
+	causeRetry           // still no room after that: collect again, with a trace
+	causeSurvival        // the survival trigger of -gc=lxr (gc_immix_trigger.go)
+)
+
+var gcCauseNames = [...]string{causeCall: "call", causeStress: "stress",
+	causeHeap: "heap", causeRetry: "retry", causeSurvival: "survival"}
 
 // ---------------------------------------------------------------------------
 // Bitmap helpers. Index i is a granule number relative to heapBase.
@@ -287,6 +303,7 @@ func nextHole(a *task.GCAlloc) bool {
 				a.Ptr = blockAddr(a.Block) + start<<lineShift
 				a.HoleStart = a.Ptr
 				a.Limit = blockAddr(a.Block) + l<<lineShift
+				rcHandOut(a.Limit - a.Ptr)
 				return true
 			}
 			a.Active = false // block exhausted; stays blockInUse until the next GC
@@ -337,6 +354,7 @@ func allocSmall(a *task.GCAlloc, size uintptr) uintptr {
 			rcBlockYoung(b)
 			ovfPtr = blockAddr(b)
 			ovfLimit = ovfPtr + blockSize
+			rcHandOut(blockSize)
 		}
 		p := ovfPtr
 		ovfPtr += size
@@ -371,6 +389,7 @@ func allocLarge(size uintptr) uintptr {
 			for i := first + 1; i <= b; i++ {
 				setBlockState(i, blockLargeTail)
 			}
+			rcHandOut(size)
 			return blockAddr(first)
 		}
 	}
@@ -456,11 +475,20 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 	sinceObjects++
 
 	if forceGC {
+		gcCause = causeStress
 		runGC()
 	}
 
 	var addr uintptr
 	ranGC, ranFull := false, false
+	if gcRC && rcSurvivalDue() {
+		// LXR section 3.2.1: collect before the objects expected to survive make
+		// the pause long (gc_immix_trigger.go). Then make room as after a full
+		// heap; if the allocation still fails, the next step is the trace.
+		gcCause = causeSurvival
+		growAfterGC(runGC())
+		ranGC = true
+	}
 	for {
 		if rounded <= maxSmallSize {
 			addr = allocSmall(a, rounded)
@@ -471,6 +499,7 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 			break
 		}
 		if !ranGC {
+			gcCause = causeHeap
 			freeBytes := runGC()
 			ranGC = true
 			growAfterGC(freeBytes)
@@ -481,6 +510,7 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 			// trace before asking the OS for more memory.
 			ranFull = true
 			gcForceFull = true
+			gcCause = causeRetry
 			growAfterGC(runGC())
 			continue
 		}
@@ -851,7 +881,7 @@ func runGC() (freeBytes uintptr) {
 	}
 	if gcStats {
 		print("gc: n=", gcNumGC, " full=", !rcByCounts, " why=", rcWhy, " live=", uint(liveBytes), " objects=", uint(liveObjects),
-			" free=", uint(freeBytes), " heap=", uint(heapBlocks<<blockShift), "\n")
+			" free=", uint(freeBytes), " heap=", uint(heapBlocks<<blockShift), " cause=", gcCauseNames[gcCause], "\n")
 	}
 	if gcBarrier {
 		barrierEpochEnd()
@@ -859,6 +889,7 @@ func runGC() (freeBytes uintptr) {
 	phase(phaseEpochEnd)
 	gcResumeWorld()
 	phaseEnd()
+	gcCause = causeCall
 	return freeBytes
 }
 

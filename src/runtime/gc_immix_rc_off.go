@@ -34,6 +34,8 @@ func lazySweepBlock(b uintptr)           {}
 func sweepAllStale()                     {}
 func rcStaleDead(s uintptr) bool         { return false }
 func rcAfterSweep()                      {}
+func rcHandOut(size uintptr)             {}
+func rcSurvivalDue() bool                { return false }
 
 const rcWhy = ""
 

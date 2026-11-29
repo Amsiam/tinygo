@@ -40,7 +40,7 @@ func phaseEnd() {
 		phaseFulls++
 		full = 1
 	}
-	print("gc pause: us=", (phaseLast-phaseBegin)/1000, " full=", full, "\n")
+	print("gc pause: us=", (phaseLast-phaseBegin)/1000, " full=", full, " cause=", gcCauseNames[gcCause], "\n")
 	print("gc phases: n=", phaseGCs, " full=", phaseFulls)
 	var total int64
 	for i, name := range [...]string{"roots", "mark", "eroots", "elog", "edec", "fin", "threads", "sweep", "eend", "resume", "logscan", "promote", "dead"} {

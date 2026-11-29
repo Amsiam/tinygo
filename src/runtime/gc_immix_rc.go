@@ -296,8 +296,10 @@ func rcDrainPromote() {
 		// the bits too, but the finalizer pass writes pointers into objects that
 		// were promoted a moment ago, between this epoch and the sweep.
 		e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
-		liveBytes += uint64(e+1-s) << granuleShift // statistics of a count-only collection
+		size := uint64(e+1-s) << granuleShift
+		liveBytes += size // statistics of a count-only collection
 		liveObjects++
+		rcPromotedBytes += size // survivors, for the survival trigger
 		barrierObjectLive(s, e)
 		rcScanFields(s, rcOpInc)
 	}
@@ -588,6 +590,7 @@ func rcAfterSweep() {
 		rcLastFull = liveBytes
 		rcStickyNew = 0
 	}
+	rcPredictSurvival()
 }
 
 // rcFinalizerRoots records the objects of registered and pending finalizers as
