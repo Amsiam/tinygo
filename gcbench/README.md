@@ -272,3 +272,80 @@ Where it stands: lxr is now clearly better than immix on bintrees (runtime and p
 on jsonloop (p99), roughly level on prodcons (p99), and worse on mapcache. What remains
 in a count-only pause, from the phase profile, is the RC work: scanning log entries and
 promoting objects (the part that has to be in the pause), and dead-object processing.
+
+## After sweeping only young and dirty blocks (step S1)
+
+A count-only collection of `-gc=lxr` now touches only the blocks that can have changed:
+those an allocator took since their last sweep, and those where an object's count
+reached zero or an object was freed (`../../DESIGN.md` section 14.5, following LXR
+section 3.3.1). All other blocks keep their line marks and are not swept again.
+
+Method, different from the sections above: the three variants ran interleaved in one
+session. Each of 10 rounds ran all four benchmarks under immix, under `-gc=lxr` as of
+the commit before S1 (built by the same compiler with `TINYGOROOT` pointing at that
+commit's `src/`) and under `-gc=lxr` with S1, rotating the order. Full tables in
+`results/eval-s1-summary.md`, raw data in `results/eval-s1-raw.csv`.
+
+Runtime (ms):
+
+| benchmark | immix | lxr before S1 | lxr with S1 |
+|---|---|---|---|
+| bintrees | 1151 ± 17 | 794 ± 11 | **703 ± 10** |
+| mapcache | 1024 ± 31 | 1406 ± 55 | 1441 ± 45 |
+| jsonloop | 944 ± 27 | 1103 ± 12 | 1080 ± 10 |
+| prodcons | 1227 ± 42 | 1501 ± 42 | 1470 ± 31 |
+
+p99 observed pause (us):
+
+| benchmark | immix | lxr before S1 | lxr with S1 |
+|---|---|---|---|
+| bintrees | 15507 ± 431 | 11998 ± 675 | 12085 ± 732 |
+| mapcache | 5106 ± 163 | 7802 ± 270 | 8039 ± 542 |
+| jsonloop | 1351 ± 143 | 72 ± 3 | 71 ± 3 |
+| prodcons | 1164 ± 39 | 1344 ± 227 | 1238 ± 78 |
+
+Max observed pause and p99.9 are in the summary. S1 did not change them beyond the
+spread; jsonloop's p99.9 mean under S1 comes from one run at 2.2 ms (the other nine:
+78 to 298 us). Peak RSS and the number of collections are the same before and with S1.
+
+What S1 changed:
+
+* **bintrees** runs 11% faster than before S1 (794 to 703 ms; the profiling builds
+  below show the same, 810 to 725 ms), 39% below immix. S1 left 23% of its block
+  visits alone.
+* **mapcache, jsonloop, prodcons:** no clear change. mapcache is 35 ms slower, within
+  one standard deviation. jsonloop and prodcons are about 2% faster here, but jsonloop
+  was 15 ms slower in the profiling runs. S1 left almost no block alone in these three:
+  the allocator took nearly every block between collections.
+* **Pauses:** unchanged. After lazy sweeping, the pause already did little per block.
+* I expected the opposite (bintrees little gain, mapcache more). The reason bintrees
+  gains is, I infer but did not measure, that its untouched blocks are full of the
+  long-lived tree, which every collection used to rebuild from the counts.
+
+### What LXR's Table 7 reports
+
+From `-tags=gcphases` builds, 5 alternating runs, means
+(`results/eval-s1-table7.md`). Pauses here are the runtime's own measurement (start of
+the collection to the world resumed), unlike the probe numbers above; the probe's
+initial `runtime.GC()` is not counted. Reclaimed objects: *young* never received an
+increment, *old* had their count fall to zero, *trace* were freed by a full collection
+although their count was above zero (cycles, stuck counts, over-counts).
+
+| benchmark | pauses/s | pause p50 / p95 (ms) | logged fields/ms (paper: Inc/ms) | young | old | trace | stuck |
+|---|---|---|---|---|---|---|---|
+| bintrees | 112 | 0.12 / 13.7 | 2.0 | 94.6% | 5.4% | 0.0% | 0.0% |
+| mapcache | 26 | 7.8 / 9.6 | 1523 | 28.5% | 71.5% | 0.0% | 0.0% |
+| jsonloop | 24 | 0.11 / 0.14 | 0.75 | 99.8% | 0.2% | 0.0% | 0.0% |
+| prodcons | 83 | 1.13 / 1.73 | 334 | 87.8% | 12.2% | 0.0% | 0.0% |
+
+Before S1 the pause p50 / p95 were 0.13 / 12.9, 7.85 / 10.4, 0.12 / 0.14 and
+1.16 / 1.81 ms (the report stores means only, so differences under 10% are not read as
+changes). Trace and stuck are 0.0% because the benchmarks make no cycles that survive a
+collection and no 6-bit count saturates; the two counters were checked with a program
+that does both (28,098 objects freed by the trace, one stuck count). The paper also
+reports the share of pauses that start before the lazy decrements finish; decrements
+still run inside the pause here (stages S3 and S4).
+
+Block visits of count-only collections under S1 (young / only dirty / still stale /
+left alone): bintrees 74.7 / 2.3 / 0.0 / 23.0%, mapcache 99.7 / 0.3 / 0.0 / 0.0%,
+jsonloop 100 / 0 / 0 / 0%, prodcons 93.8 / 6.2 / 0.0 / 0.0%.
