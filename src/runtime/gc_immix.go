@@ -845,10 +845,6 @@ func runGC() (freeBytes uintptr) {
 			rcFinalizerRoots()
 		}
 		rcEpoch()
-		if rcByCounts {
-			rcRearmLogged()
-			phase(phaseEpochEnd) // profile: the re-arm is counted with the epoch end
-		}
 	}
 
 	// Queue finalizers of unreachable objects and resurrect those objects (and
@@ -875,6 +871,8 @@ func runGC() (freeBytes uintptr) {
 	rcAfterSweep()
 
 	if gcVerify {
+		rcVerifyUnlogged() // before any lazy sweep below hides what it looks for
+
 		// verifyHeap looks at swept blocks. After a count-only collection most are
 		// not, so every fourth one sweeps them all first; the others stay lazy, which
 		// lets the count verifier (rcVerify, which needs no sweep) and the stress

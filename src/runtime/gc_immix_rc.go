@@ -2,8 +2,8 @@
 
 package runtime
 
-// Reference counts for the Immix heap (milestone M4, step 4.2; DESIGN.md
-// sections 4 to 6). Selected with -gc=lxr.
+// Reference counts for the Immix heap (milestone M4; DESIGN.md sections 4 to 6
+// and 14). Selected with -gc=lxr.
 //
 // References: Zhao, Blackburn, McKinley, "Low-Latency, High-Throughput Garbage
 // Collection" (LXR), PLDI 2022, sections 3.1 to 3.3 (coalescing, deferred
@@ -11,23 +11,26 @@ package runtime
 // Yang, McKinley, "Taking Off the Gloves with Reference Counting Immix",
 // OOPSLA 2013.
 //
-// In this step the counts are built and verified but not yet used to free
-// anything: the stop-the-world trace stays the reclaimer. Each collection
-// pause runs one RC epoch between marking and sweeping:
+// Each collection pause runs one RC epoch (rcEpoch):
 //
 //  1. increments: every object a root scan hit (once per object), then the
 //     current value of every field in the barrier log. An object whose count
 //     goes 0 to 1 is promoted: it increments everything its layout says it
 //     points to. Young objects are never logged, so this is the only place
 //     their fields get counted.
-//  2. decrements: the roots of the previous epoch (deferral), then the old value
-//     of every logged field. An object whose count reaches 0 is dead and
-//     decrements everything it points to.
-//  3. verification (-tags=gcverify): the counts are recomputed from the heap and
+//  2. a count-only collection re-arms the barrier bits of the logged fields.
+//  3. decrements: the roots of the previous epoch (deferral) and the old value
+//     of every logged field go on the decrement queue, which is then emptied. An
+//     object whose count reaches 0 is dead (rcDeath): its references join the
+//     queue, and in a count-only collection it is hidden at once.
+//  4. verification (-tags=gcdebug): the counts are recomputed from the heap and
 //     compared with the table (rcVerify).
-//  4. after finalizers (rcAfterFinalizers): objects the trace is about to free
-//     give back the references they held; objects the finalizer pass resurrected
-//     get a sticky count (DESIGN.md D3).
+//  5. in a full collection, after finalizers (rcAfterFinalizers): objects the
+//     trace is about to free give back the references they held; objects the
+//     finalizer pass resurrected get a sticky count (DESIGN.md D3).
+//
+// A count-only collection then frees what the counts say is dead; a full one,
+// what its trace did not mark (see "Count-only collections" below).
 //
 // A count is six bits and sticky at 63: it is never decremented once it reached 63.
 // Objects with an unknown layout count as sticky, and so do resurrected ones.
@@ -73,7 +76,6 @@ func rcTableBytes() uintptr {
 
 const (
 	rcOpInc     = iota // increment every referent
-	rcOpDec            // decrement every referent
 	rcOpComp           // add every referent to the verifier's table
 	rcOpDecLive        // decrement the referents that were marked
 )
@@ -96,12 +98,14 @@ var (
 	rootCur    unsafe.Pointer // []uintptr, granules hit by root scans in this epoch
 	rootPrev   unsafe.Pointer // the same for the previous epoch
 	promoteQ   unsafe.Pointer // []uintptr, objects promoted and not yet scanned
-	deadQ      unsafe.Pointer // []uintptr, objects that died and are not yet scanned
-	rcQueueCap uintptr        // entries each of these four queues can hold (see initRC)
+	rcQueueCap uintptr        // entries each of these three queues can hold (see initRC)
 	rootCurN   uintptr
 	rootPrevN  uintptr
 	promoteN   uintptr
-	deadN      uintptr
+
+	decQ   unsafe.Pointer // []uintptr, the decrement queue: pointer values to decrement the referents of
+	decCap uintptr        // entries it can hold (see initRC)
+	decN   uintptr
 
 	rcLenient    bool // a pre-log happened: over-counts are expected
 	rcOverCounts uint64
@@ -127,16 +131,24 @@ func initRC() {
 	rcCheckTab = reserve(bytes)
 	rootBits = reserve((maxBlocks*granulesPerBlock + 63) / 64 * 8)
 	// No queue holds an object twice at once. rootBits sees to it for the roots.
-	// An object enters the promote queue only when its count leaves 0 and the dead
-	// queue only when it reaches 0, and each of the two is empty before any count
-	// moves the other way (rcEpoch, rcAfterFinalizers). So one entry per granule
-	// of the maximum heap is always enough, and the check in rcPush is an
-	// assertion. Only the pages used are touched.
+	// An object enters the promote queue only when its count leaves 0, and that
+	// queue is empty before any count is decremented (rcEpoch,
+	// rcAfterFinalizers). So one entry per granule of the maximum heap is always
+	// enough, and the check in rcPush is an assertion. Only the pages used are
+	// touched.
 	rcQueueCap = maxBlocks * granulesPerBlock
 	rootCur = reserve(rcQueueCap * 8)
 	rootPrev = reserve(rcQueueCap * 8)
 	promoteQ = reserve(rcQueueCap * 8)
-	deadQ = reserve(rcQueueCap * 8)
+	// The decrement queue is empty when it receives an epoch's decrements: at most
+	// one old value per heap word (the log's bound) and one root per granule. Then,
+	// while it is emptied, it receives the references of the objects that die, and
+	// no word twice: counts only go down meanwhile, so no object dies twice, and
+	// memory a death frees cannot hold another object with a count before the next
+	// collection, which empties the queue first. So 2.5 entries per heap word are
+	// always enough.
+	decCap = maxBlocks * blockSize / 8 * 5 / 2
+	decQ = reserve(decCap * 8)
 	blockFlags = reserve(maxBlocks)
 }
 
@@ -199,6 +211,15 @@ func rcPush(q unsafe.Pointer, n *uintptr, v uintptr) {
 	*n++
 }
 
+// rcQueueDec puts a pointer value on the decrement queue.
+func rcQueueDec(v uintptr) {
+	if decN == decCap {
+		runtimeFatal("gc: decrement queue overflow")
+	}
+	*(*uintptr)(unsafe.Add(decQ, decN*8)) = v
+	decN++
+}
+
 // rcRecordRoot remembers that a root scan hit the object at granule s. Called
 // by markRoot; each object is recorded once per epoch.
 func rcRecordRoot(s uintptr) {
@@ -237,9 +258,84 @@ func rcDec(s uintptr) {
 	default:
 		rcPut(rcTable, s, c-1)
 		if c == 1 {
-			rcDied++
-			rcBlockDirty(s / granulesPerBlock)
-			rcPush(deadQ, &deadN, s)
+			rcDeath(s)
+		}
+	}
+}
+
+// rcDeath handles the object at granule s, whose count just reached 0 (DESIGN.md
+// 14.7, "Death"). Its references are queued for decrement at once, while its
+// memory is certainly still its own.
+//
+// In a collection that frees by counts the object is then hidden: its start, end
+// and noscan bits are cleared, so that no stale pointer on a stack can bring it
+// back (the fast conservative paper clears the object map bit when a count falls
+// to 0, section 3.3), and so are its unlogged bits, so that no barrier logs its
+// words once the memory is reused. A large object's blocks are freed at once; a
+// small object's lines come back when its block is swept. A pinned object is
+// not hidden: it lives until free.
+//
+// A full collection leaves the bits alone: the world stays stopped until its sweep
+// clears every dead object, and the finalizer pass must still find, and may
+// resurrect, objects whose count fell to 0.
+func rcDeath(s uintptr) {
+	rcDied++
+	cnt(cntDied, 1)
+	e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+	// The object is dead: its bytes leave the live statistics.
+	if n := uint64(e+1-s) << granuleShift; liveBytes >= n && liveObjects > 0 {
+		liveBytes -= n
+		liveObjects--
+	}
+	rcBlockDirty(s / granulesPerBlock)
+	noscan := bmGet(noscanBits, s)
+	if !noscan {
+		rcQueueReferents(s, e)
+	}
+	if rcByCounts && !bmGet(pinBits, s) {
+		if gcVerify && bmGet(markBits, s) {
+			// The debug trace of this collection reached it, so something still
+			// refers to it. Once it is hidden, rcVerify cannot see it anymore.
+			println("gc rc verify: a reachable object's count reached 0: object", heapBase+s<<granuleShift,
+				"layout id", uint(*(*uint16)(unsafe.Add(layoutIDs, s*2))))
+			runtimeFatal("gc rc verify: freeing a reachable object")
+		}
+		rcHide(s, e, noscan)
+	}
+}
+
+// rcQueueReferents queues for decrement every value in a pointer field of the
+// object at granules [s, e] that points into the heap.
+func rcQueueReferents(s, e uintptr) {
+	base := heapBase + s<<granuleShift
+	n := (e + 1 - s) * 2
+	cnt(cntWords, uint64(n))
+	for k := uintptr(0); k < n; k++ {
+		if !wordIsPointer(s, k) {
+			continue
+		}
+		cnt(cntPointers, 1)
+		if v := *(*uintptr)(unsafe.Pointer(base + k*8)); isOnHeap(v) {
+			rcQueueDec(v)
+		}
+	}
+}
+
+// rcHide removes the dead object at granules [s, e] from the side metadata. Its
+// neighbours share the bitmap words, and from step S3.1 on, threads allocate and
+// run barriers while objects die, so every clear is atomic.
+func rcHide(s, e uintptr, noscan bool) {
+	bmClearAtomic(startBits, s)
+	bmClearAtomic(endBits, e)
+	if noscan {
+		bmClearAtomic(noscanBits, s) // such objects never have unlogged bits
+	} else {
+		unloggedClearAtomic(s*2, (e+1)*2-1)
+	}
+	if b := s / granulesPerBlock; blockStateOf(b) == blockLargeHead {
+		setBlockState(b, blockFree)
+		for t := b + 1; t < heapBlocks && blockStateOf(t) == blockLargeTail; t++ {
+			setBlockState(t, blockFree)
 		}
 	}
 }
@@ -248,13 +344,6 @@ func rcDec(s uintptr) {
 // granule s refer to.
 func rcScanFields(s uintptr, op int) {
 	e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
-	if op == rcOpDec {
-		// The object is dead: its bytes leave the live statistics.
-		if n := uint64(e+1-s) << granuleShift; liveBytes >= n && liveObjects > 0 {
-			liveBytes -= n
-			liveObjects--
-		}
-	}
 	if bmGet(noscanBits, s) {
 		return
 	}
@@ -273,8 +362,6 @@ func rcScanFields(s uintptr, op int) {
 		switch op {
 		case rcOpInc:
 			rcInc(t)
-		case rcOpDec:
-			rcDec(t)
 		case rcOpComp:
 			if c := rcGet(rcCheckTab, t); c < rcSticky {
 				rcPut(rcCheckTab, t, c+1)
@@ -305,11 +392,14 @@ func rcDrainPromote() {
 	}
 }
 
-func rcDrainDead() {
-	for deadN != 0 {
-		deadN--
-		cnt(cntDied, 1)
-		rcScanFields(*(*uintptr)(unsafe.Add(deadQ, deadN*8)), rcOpDec)
+// rcDrainDecrements applies every queued decrement, including those of the objects
+// that die on the way.
+func rcDrainDecrements() {
+	for decN != 0 {
+		decN--
+		if t, ok := findObject(*(*uintptr)(unsafe.Add(decQ, decN*8))); ok {
+			rcDec(t)
+		}
 	}
 }
 
@@ -324,13 +414,22 @@ func rcEpoch() {
 	rcLogDone = rcLogProcess(0)
 	phase(phaseEpochLog)
 
-	for i := uintptr(0); i < rootPrevN; i++ {
-		rcDec(*(*uintptr)(unsafe.Add(rootPrev, i*8)))
+	if rcByCounts {
+		// Re-arm before anything can die: a death clears its object's bits, and
+		// arming them afterwards would leave bits in free memory (R4).
+		rcRearmLogged()
+		phase(phaseEpochEnd) // profile: the re-arm is counted with the epoch end
 	}
-	rcLogDecrement(0, rcLogDone)
+
+	// The previous epoch's roots (deferral), as addresses, then the old values of
+	// this epoch's log.
+	for i := uintptr(0); i < rootPrevN; i++ {
+		rcQueueDec(heapBase + *(*uintptr)(unsafe.Add(rootPrev, i*8))<<granuleShift)
+	}
+	rcQueueOldValues(0, rcLogDone)
 	phase(phaseEpochDec)
-	rcDrainDead()
-	phase(phaseDead)
+	rcDrainDecrements()
+	phase(phaseDrain)
 
 	if gcVerify {
 		rcVerify()
@@ -348,8 +447,8 @@ func rcAfterFinalizers() {
 	// emptied at the end of this pause, so count them now.
 	late := rcLogDone
 	rcLogDone = rcLogProcess(late)
-	rcLogDecrement(late, rcLogDone)
-	rcDrainDead()
+	rcQueueOldValues(late, rcLogDone)
+	rcDrainDecrements()
 	// Objects the sweep will free give back the references they hold, so the
 	// counts of the objects that survive stay exact.
 	for s, ok := bmNext(startBits, 0, last); ok; s, ok = bmNext(startBits, s+1, last) {
@@ -384,7 +483,7 @@ func rcAfterFinalizers() {
 			break
 		}
 	}
-	rcDrainDead()
+	rcDrainDecrements()
 	if gcStats {
 		println("gc rc: trace freed", uint(rcFreeObjs), "objects", uint(rcFreeBytes), "bytes with count 0;",
 			uint(rcKeepObjs), "objects", uint(rcKeepBytes), "bytes with a count above 0 (cumulative)")
@@ -499,12 +598,13 @@ func rcLogProcess(from uintptr) uintptr {
 	return end
 }
 
-// rcLogDecrement decrements the old referent of the log entries [from, to).
-func rcLogDecrement(from, to uintptr) {
+// rcQueueOldValues queues for decrement the old values of the log entries
+// [from, to). The log is emptied at the end of the pause; the queue keeps them.
+func rcQueueOldValues(from, to uintptr) {
 	for i := from; i < to; i++ {
 		ent := (*barrierEntry)(unsafe.Add(barrierLog, i*unsafe.Sizeof(barrierEntry{})))
-		if t, ok := findObject(ent.old); ok {
-			rcDec(t)
+		if isOnHeap(ent.old) {
+			rcQueueDec(ent.old)
 		}
 	}
 }
@@ -533,7 +633,7 @@ func rcLogDecrement(from, to uintptr) {
 //
 // Debug builds (gcdebug) still trace during a count-only collection. The marks
 // are not used for the sweep; they are only there so the verifier can check that
-// no marked object has a count of 0, which would be a live object freed by mistake.
+// no live object is freed by mistake.
 
 // When a full collection is due (the policy of step 4.3c). Counts cannot free
 // cycles or objects whose count saturated, so such garbage piles up as retained
@@ -717,21 +817,17 @@ func sweepKeep(b, s uintptr) {
 	}
 }
 
-// rcRearmLogged runs in a count-only collection after the RC epoch and before the
-// sweep. The sweep no longer re-arms every live object, so the fields that were
+// rcRearmLogged runs in a count-only collection after the increments and before any
+// decrement. The sweep no longer re-arms every live object, so the fields that were
 // logged in the epoch that is ending (their unlogged bit is clear) get it back here.
 //
-// It sets the bit of every entry without asking whether the object is still alive.
-// An entry exists only for a word whose bit was armed, which makes it a pointer
-// word, so setting it is always right for a live object. A dead object keeps the
-// bit until the sweep clears it: the per-object sweep and the large-object sweep in
-// this pause, but the lazy sweep only when it reaches the block. Until then nothing
-// may log the word again, because the object's death has already decremented the
-// value it holds. Mutators cannot reach the object, and the pre-log at the end of
-// the pause skips it (deadUnswept in gc_immix_barrier.go; without that, referenced
-// objects were freed). Asking findObject here instead would be slow: a field inside
-// a large object (a big map bucket array) makes it walk back over every block of
-// the object, which cost 4.5 s over a mapcache run.
+// It does not ask whether the entry's object is alive, because it is: the program
+// only stores into objects it can reach, and nothing has died since the previous
+// collection. An entry exists only for a word whose bit was armed, which makes it a
+// pointer word. An object that dies below has its bits cleared again (rcHide).
+// Asking findObject here would be slow anyway: a field inside a large object (a big
+// map bucket array) makes it walk back over every block of the object, which cost
+// 4.5 s over a mapcache run.
 func rcRearmLogged() {
 	end := uintptr(barrierTop)
 	for i := uintptr(0); i < end; i++ {
@@ -794,6 +890,32 @@ func rcVerifySwept(s uintptr) {
 	if rcGet(rcTable, s) == 0 && !bmGet(pinBits, s) {
 		println("gc verify: object", heapBase+s<<granuleShift, "has count 0 and survived the sweep; block state", blockStateOf(s/granulesPerBlock), "flags", blockFlagsOf(s/granulesPerBlock))
 		runtimeFatal("gc verify: dead object kept by the sweep")
+	}
+}
+
+// rcVerifyUnlogged runs in debug builds at the end of every collection, world
+// stopped: every unlogged bit must lie in a live object, one with a count above 0 or
+// pinned. A bit left in free memory is dangerous: zeroing a new object there would
+// log whatever the words hold as old values, and the next collection would decrement
+// what they point to.
+func rcVerifyUnlogged() {
+	var s, end uintptr // the object found last: granules [s, end)
+	words := (gcHeapSpan>>3 + 63) / 64
+	for wi := uintptr(0); wi < words; wi++ {
+		for w := *(*uint64)(unsafe.Add(unloggedBits, wi*8)); w != 0; w &= w - 1 {
+			i := wi*64 + uintptr(bits.TrailingZeros64(w))
+			if g := i / 2; g >= s && g < end { // two words per granule
+				continue
+			}
+			t, ok := findObject(heapBase + i<<3)
+			if !ok || rcGet(rcTable, t) == 0 && !bmGet(pinBits, t) {
+				println("gc rc verify: unlogged bit outside a live object: word", heapBase+i<<3,
+					"block state", blockStateOf(i/(2*granulesPerBlock)), "full collection", !rcByCounts)
+				runtimeFatal("gc rc verify: unlogged bit in dead memory")
+			}
+			e, _ := bmNext(endBits, t, heapBlocks*granulesPerBlock-1)
+			s, end = t, e+1
+		}
 	}
 }
 

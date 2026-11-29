@@ -8,7 +8,7 @@ const (
 	phaseMark              // drain the mark stack (full collections only)
 	phaseEpochRoots        // RC: increment the objects roots hit
 	phaseEpochLog          // RC: process the log (increments, promotion)
-	phaseEpochDec          // RC: decrements, dead objects
+	phaseEpochDec          // RC: queue the decrements (previous roots, old values)
 	phaseFinalizers        // finalizer scan and RC fix-up (full collections only)
 	phaseThreads           // fold per-thread allocator state
 	phaseSweep             // sweep every block
@@ -16,7 +16,7 @@ const (
 	phaseResume            // resume the world
 	phaseLogScan           // RC: the loop over the log entries
 	phasePromote           // RC: scanning the fields of promoted objects
-	phaseDead              // RC: scanning the fields of dead objects
+	phaseDrain             // RC: apply the queued decrements, including deaths
 	phaseCount
 )
 

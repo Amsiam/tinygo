@@ -278,6 +278,15 @@ func barrierObjectDead(s, e uintptr) {
 	unloggedRange(s*2, (e+1)*2-1, false)
 }
 
+// unloggedClearAtomic clears the bits [lo, hi] while other threads may be running
+// barriers, whose bits share the same words.
+func unloggedClearAtomic(lo, hi uintptr) {
+	for i := lo; i <= hi; i = i&^63 + 64 {
+		last := min(hi, i|63)
+		atomic.AndUint64(bmWord(unloggedBits, i), ^(^uint64(0) >> (63 - (last - i)) << (i & 63)))
+	}
+}
+
 // barrierEpochEnd runs at the end of every collection, world stopped. Nothing
 // consumes the log yet, so it is simply emptied.
 func barrierEpochEnd() {
@@ -312,8 +321,9 @@ func barrierEpochEnd() {
 // value and the late store is seen at the next pause; if it had, the entry holds
 // the value the field has now, which gets one increment and one decrement that
 // cancel. A field is only touched if its bit would otherwise be unlogged, so
-// young objects and non-pointer words cost nothing. Dead objects are skipped too
-// (deadUnswept).
+// young objects, non-pointer words and dead objects cost nothing: every unlogged
+// bit lies in a live object (a death clears its object's bits, and -tags=gcdebug
+// checks this after every collection, see rcVerifyUnlogged).
 var (
 	gcPendingAddr uintptr // thread-local (the pass marks it): field range of this thread's latest barrier
 	gcPendingSize uintptr // thread-local
@@ -344,33 +354,12 @@ func barrierPrelogThread(a *task.GCAlloc) {
 	// The world is stopped, so plain reads and writes are fine here.
 	for w := lo &^ 7; w < hi; w += 8 {
 		i := (w - heapBase) >> 3
-		if bmGet(unloggedBits, i) && !deadUnswept(w) {
+		if bmGet(unloggedBits, i) {
 			bmClear(unloggedBits, i)
 			rcNotePrelog()
 			barrierAppend(w, *(*uintptr)(unsafe.Pointer(w)))
 		}
 	}
-}
-
-// deadUnswept reports whether the heap word at address w belongs to a dead object
-// in a block that has not been swept yet, which only -gc=lxr has. A collection that
-// frees by counts leaves most blocks for the allocator to sweep, and until then
-// their dead objects keep the unlogged bits (rcRearmLogged sets the bits of logged
-// fields again without checking whether the object survived).
-//
-// A pending range is a thread's latest one, however old, and zeroing a new object
-// runs the bulk barrier, so it is often the object the thread allocated last. It
-// can therefore lie in such a dead object, whose words must not be logged: the
-// entry's old value would be decremented at the next collection although the
-// object's death already did that. Once the memory has been reused, nothing
-// cancels the second decrement, and an object that is still referenced can be
-// freed. findObject hides the dead objects of unswept blocks.
-func deadUnswept(w uintptr) bool {
-	if blockStateOf((w-heapBase)>>blockShift) != blockStale {
-		return false
-	}
-	_, ok := findObject(w)
-	return !ok
 }
 
 // barrierPrelog is called at the end of a collection with the world stopped.
