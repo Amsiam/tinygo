@@ -804,6 +804,13 @@ func runGC() (freeBytes uintptr) {
 	if rcByCounts {
 		zeroYoungLineMarks()
 	} else {
+		// A full collection changes counts before it sweeps, while rcStaleDead takes
+		// a count of 0 in a stale block to mean "dead since an earlier collection".
+		// An object whose count fell to 0 in this collection would be hidden from
+		// the finalizer pass, which could then not resurrect it: it was freed with
+		// its finalizer still to run. So the lazy sweep is finished first, while
+		// that rule is still true.
+		sweepAllStale()
 		memzero(lineMarks, heapBlocks*linesPerBlock)
 	}
 
