@@ -777,7 +777,18 @@ func runGC() (freeBytes uintptr) {
 		memzero(lineMarks, heapBlocks*linesPerBlock)
 	}
 
+	// A debug build (gcdebug, gccheck) prints while the world is stopped. A thread
+	// stopped in the middle of a print would keep printLock, and the collector would
+	// wait for it forever. Holding the lock while the world stops means that no
+	// stopped thread holds it. Only print and println take it, after their
+	// arguments are evaluated, so nothing waits for gcLock while holding it.
+	if gcStats || gcCheck {
+		printlock()
+	}
 	gcMarkReachable() // stops the world, marks stacks and globals
+	if gcStats || gcCheck {
+		printunlock()
+	}
 	phase(phaseRoots)
 	if !rcTraceOff {
 		drainMarkStack()
