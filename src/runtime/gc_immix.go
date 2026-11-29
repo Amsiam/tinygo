@@ -193,8 +193,17 @@ func isOnHeap(ptr uintptr) bool {
 	return ptr >= heapBase && ptr < heapBase+heapBlocks<<blockShift
 }
 
+// mapNoReserve is MAP_NORESERVE on linux/amd64, the only target -gc=immix
+// supports.
+const mapNoReserve = 0x4000
+
+// reserve maps size bytes of zeroed memory for side metadata. The tables are
+// sized for the worst case of the maximum heap, and only the pages that get
+// touched use memory. mapNoReserve keeps the kernel from counting a whole table
+// against its memory limit up front; it has no effect when overcommit is strict
+// (vm.overcommit_memory=2).
 func reserve(size uintptr) unsafe.Pointer {
-	p := mmap(nil, size, flag_PROT_READ|flag_PROT_WRITE, flag_MAP_PRIVATE|flag_MAP_ANONYMOUS, -1, 0)
+	p := mmap(nil, size, flag_PROT_READ|flag_PROT_WRITE, flag_MAP_PRIVATE|flag_MAP_ANONYMOUS|mapNoReserve, -1, 0)
 	if p == unsafe.Pointer(^uintptr(0)) {
 		runtimeFatal("gc: cannot allocate side metadata")
 	}

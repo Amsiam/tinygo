@@ -39,8 +39,6 @@ import (
 
 const gcBarrier = true
 
-const barrierLogEntries = 4 << 20
-
 type barrierEntry struct {
 	addr uintptr // address of the field that was overwritten
 	old  uintptr // the value it held before
@@ -50,6 +48,7 @@ var (
 	unloggedBits   unsafe.Pointer // one bit per pointer-sized word of the heap
 	gcHeapSpan     uintptr        // size in bytes of the usable heap, for the fast path
 	barrierLog     unsafe.Pointer // []barrierEntry
+	barrierLogCap  uint64         // entries the log can hold (see initBarrier)
 	barrierTop     uint64         // next free log entry (atomic)
 	barrierSlowN   uint64         // slow path executions in the current epoch (atomic)
 	barrierSlowAll uint64         // slow path executions since start (atomic)
@@ -59,7 +58,15 @@ func initBarrier() {
 	words := maxBlocks * blockSize / 8
 	unloggedBits = reserve((words + 63) / 64 * 8)
 	initLayouts()
-	barrierLog = reserve(barrierLogEntries * unsafe.Sizeof(barrierEntry{}))
+	// One entry per heap word is the most the log ever needs. Logging a word
+	// clears its unlogged bit, so each word has one logger. Bits are set again only
+	// during a pause: for objects it promotes (young until then, so not logged
+	// yet), and by the sweep and the re-arm, after which nothing is logged until
+	// barrierEpochEnd has emptied the log. So the log cannot overflow, however much
+	// the mutators store; the check in barrierAppend is an assertion. The log is
+	// large (2 GiB for a 1 GiB heap), but only the pages an epoch uses are touched.
+	barrierLogCap = uint64(words)
+	barrierLog = reserve(words * unsafe.Sizeof(barrierEntry{}))
 	gcHeapSpan = heapBlocks << blockShift
 	if gcCheck {
 		initCheck()
@@ -115,7 +122,7 @@ func barrierLogWord(i uintptr) {
 // barrierAppend adds an entry to the log.
 func barrierAppend(addr, old uintptr) {
 	n := atomic.AddUint64(&barrierTop, 1) - 1
-	if n >= barrierLogEntries {
+	if n >= barrierLogCap {
 		runtimeFatal("gc: write barrier log overflow")
 	}
 	e := (*barrierEntry)(unsafe.Add(barrierLog, uintptr(n)*unsafe.Sizeof(barrierEntry{})))

@@ -50,8 +50,6 @@ import (
 
 const gcRC = true
 
-const rcQueueEntries = 4 << 20
-
 // A count has six bits, packed ten to a 64-bit word (four bits of each word are
 // unused). rcSticky is the largest count: once reached it is never decremented
 // again. The LXR paper uses two bits, which saturated far too often here: in
@@ -99,6 +97,7 @@ var (
 	rootPrev   unsafe.Pointer // the same for the previous epoch
 	promoteQ   unsafe.Pointer // []uintptr, objects promoted and not yet scanned
 	deadQ      unsafe.Pointer // []uintptr, objects that died and are not yet scanned
+	rcQueueCap uintptr        // entries each of these four queues can hold (see initRC)
 	rootCurN   uintptr
 	rootPrevN  uintptr
 	promoteN   uintptr
@@ -127,10 +126,17 @@ func initRC() {
 	rcTable = reserve(bytes)
 	rcCheckTab = reserve(bytes)
 	rootBits = reserve((maxBlocks*granulesPerBlock + 63) / 64 * 8)
-	rootCur = reserve(rcQueueEntries * 8)
-	rootPrev = reserve(rcQueueEntries * 8)
-	promoteQ = reserve(rcQueueEntries * 8)
-	deadQ = reserve(rcQueueEntries * 8)
+	// No queue holds an object twice at once. rootBits sees to it for the roots.
+	// An object enters the promote queue only when its count leaves 0 and the dead
+	// queue only when it reaches 0, and each of the two is empty before any count
+	// moves the other way (rcEpoch, rcAfterFinalizers). So one entry per granule
+	// of the maximum heap is always enough, and the check in rcPush is an
+	// assertion. Only the pages used are touched.
+	rcQueueCap = maxBlocks * granulesPerBlock
+	rootCur = reserve(rcQueueCap * 8)
+	rootPrev = reserve(rcQueueCap * 8)
+	promoteQ = reserve(rcQueueCap * 8)
+	deadQ = reserve(rcQueueCap * 8)
 	blockFlags = reserve(maxBlocks)
 }
 
@@ -186,7 +192,7 @@ func rcPut(tab unsafe.Pointer, s uintptr, v uint64) {
 }
 
 func rcPush(q unsafe.Pointer, n *uintptr, v uintptr) {
-	if *n == rcQueueEntries {
+	if *n == rcQueueCap {
 		runtimeFatal("gc: reference counting queue overflow")
 	}
 	*(*uintptr)(unsafe.Add(q, *n*8)) = v
