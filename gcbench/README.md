@@ -9,6 +9,7 @@ Benchmarks for comparing the garbage collectors: `tinygo -gc=conservative`,
 | `mapcache` | map with churn: mixed get/insert/delete of 64-512 byte values, bounded size |
 | `jsonloop` | `encoding/json` marshal and unmarshal of structured records in a loop |
 | `prodcons` | goroutines: 4 producers allocate messages, 4 consumers keep a window alive |
+| `cycles` | garbage that counting cannot free: rings of doubly linked nodes, a sliding window of 64 kept alive, so the dropped rings are cycles only a trace reclaims |
 
 ## Run
 

@@ -14,7 +14,7 @@ import argparse, csv, os, re, statistics, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TINYGO = os.path.join(HERE, "..", "build", "tinygo")
-ALL_BENCH = ["bintrees", "mapcache", "jsonloop", "prodcons"]
+ALL_BENCH = ["bintrees", "mapcache", "jsonloop", "prodcons", "cycles"]
 ALL_CONFIGS = ["go", "tinygo-conservative", "tinygo-precise", "tinygo-immix", "tinygo-immix-barrier", "tinygo-lxr"]
 METRICS = ["ms", "gcs", "maxpause_us", "p99_us", "p999_us", "alloc_mb", "rss_mb"]
 
