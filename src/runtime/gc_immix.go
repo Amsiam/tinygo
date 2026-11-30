@@ -274,6 +274,14 @@ func setHeapEnd(newHeapEnd uintptr) {
 func nextBlockWith(state uint8, cursor *uintptr) (uintptr, bool) {
 	for b := *cursor; b < heapBlocks; b++ {
 		if blockStateOf(b) == blockStale {
+			if rcSkipStale() {
+				// Decrements are pending: objects in this block may still die,
+				// and the block would be swept a second time when the queue
+				// empties (rcLazyDone). Leave it. If no block is left, the
+				// failed allocation finishes the decrements (allocSlow) and
+				// the walk starts again.
+				continue
+			}
 			lazySweepBlock(b)
 		}
 		if blockStateOf(b) == state {

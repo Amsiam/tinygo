@@ -51,3 +51,43 @@ func lxrTestSetBudget(budget uint64) uint64 {
 	gcLock.Unlock()
 	return old
 }
+
+var testSweeps uint64
+
+// testNoteSweep counts the blocks the allocator swept lazily.
+func testNoteSweep() { testSweeps++ }
+
+// lxrTestSweeps returns the number of blocks swept lazily so far.
+func lxrTestSweeps() uint64 {
+	gcLock.Lock()
+	n := testSweeps
+	gcLock.Unlock()
+	return n
+}
+
+// lxrTestStale returns the number of blocks waiting for a lazy sweep.
+func lxrTestStale() int {
+	gcLock.Lock()
+	n := 0
+	for b := uintptr(0); b < heapBlocks; b++ {
+		if blockStateOf(b) == blockStale {
+			n++
+		}
+	}
+	gcLock.Unlock()
+	return n
+}
+
+var testSweepPending bool
+
+// rcSkipStale reports whether the allocator leaves stale blocks alone (nextBlockWith).
+func rcSkipStale() bool { return rcWorkPending() && !testSweepPending }
+
+// lxrTestSweepPending lets the allocator sweep stale blocks while decrements are
+// pending again, as before step S3.3, so that the test of rule R3 can build its
+// situation. The rule still holds, but without this nothing reaches it.
+func lxrTestSweepPending(on bool) {
+	gcLock.Lock()
+	testSweepPending = on
+	gcLock.Unlock()
+}

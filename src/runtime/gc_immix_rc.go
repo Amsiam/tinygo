@@ -1131,6 +1131,7 @@ func blockHasReservedLine(b uintptr) bool {
 // none of them allocates into a stale block, and the barrier only touches the
 // unlogged bits, which sweepBlockCounts updates with atomic operations.
 func lazySweepBlock(b uintptr) {
+	testNoteSweep()
 	sweepBlockCounts(b)
 }
 
