@@ -50,3 +50,19 @@ func lxrTestSatbReport() (started, completed, cancelled, checkedA, badA, checked
 	gcLock.Unlock()
 	return
 }
+
+// lxrTestSatbPolicy lets the growth and sticky rules start a trace (the default) or
+// not, so that a test decides what runs.
+func lxrTestSatbPolicy(on bool) {
+	gcLock.Lock()
+	satbPolicy = on
+	gcLock.Unlock()
+}
+
+// lxrTestSatbFreed returns what traces reclaimed so far.
+func lxrTestSatbFreed() (objects, bytes uint64) {
+	gcLock.Lock()
+	objects, bytes = satbFreedObjs, satbFreedBytes
+	gcLock.Unlock()
+	return
+}

@@ -41,9 +41,14 @@ var (
 	satbSnap   unsafe.Pointer // debug builds: the stop-the-world marks at the start
 	satbTop    uintptr
 	satbActive bool
-	satbAuto   = true  // start a trace at every count-only pause that has none
-	satbArm    bool    // start one at the next, once (tests)
-	satbBudget = 16384 // words one slice scans
+	satbAuto   bool   // start a trace at every count-only pause that has none (tests)
+	satbArm    bool   // start one at the next, once (tests)
+	satbWant   bool   // the policy asks for one: the growth or sticky rule fired
+	satbPolicy = true // the policy may ask (tests switch it off)
+	satbDone   bool   // a trace finished and reclaimed in this pause
+
+	satbFreedObjs, satbFreedBytes uint64  // objects the trace reclaimed
+	satbBudget                    = 16384 // words one slice scans
 
 	satbStarted, satbCompleted, satbCancelled uint64
 	satbMarked                                uint64 // objects marked, all traces
@@ -170,12 +175,103 @@ func satbAtPause() {
 	if gcVerify {
 		satbCheck()
 	}
+	satbReclaim()
+	satbDone = true
+	// Everything this pause queues is applied before the world runs again: no
+	// decrement may be left that refers to an object just reclaimed, whose memory
+	// the allocator could hand out again before it is applied.
+	rcLazyEpoch = false
 	if gcStats {
-		println("gc satb: trace complete: marked", uint(satbMarked), "objects in all;",
+		println("gc satb: trace complete: reclaimed", uint(satbFreedObjs), "objects", uint(satbFreedBytes), "bytes in all; marked", uint(satbMarked), "objects in all;",
 			"snapshot check", uint(satbCheckedA), "objects,", uint(satbBadA), "missed;",
 			"reachable at the end", uint(satbCheckedB), "objects,", uint(satbBadB), "unmarked")
 	}
 	satbEnd()
+}
+
+// satbReclaim runs when a trace is finished, in the pause: an object with a count
+// that the trace did not mark was unreachable when the trace started and cannot
+// have become reachable (the rules S1 to S3), so it is garbage that counting could
+// not see (a cycle, or a count that stuck). It does what death does: it gives
+// back the references it held and is hidden. Pinned objects stay. Objects with
+// finalizers were roots of the trace, so none is reclaimed here.
+//
+// What the object held is decremented only where the referent lives on: a
+// referent the trace did not mark is reclaimed too, with its count cleared.
+func satbReclaim() {
+	for b := uintptr(0); b < heapBlocks; b++ {
+		if st := blockStateOf(b); st == blockFree || st == blockLargeTail {
+			continue
+		}
+		lo := b * granulesPerBlock
+		words := (*[rcBlockWords]uint64)(unsafe.Add(rcTable, b*rcBlockWords*8))
+		for w, v := range words {
+			for k := uintptr(0); v != 0; k, v = k+1, v>>rcBits {
+				if v&rcSticky == 0 {
+					continue
+				}
+				s := lo + uintptr(w)*rcPerWord + k
+				if bmGet(satbBits, s) || bmGet(pinBits, s) || !bmGet(startBits, s) {
+					continue
+				}
+				satbReclaimObject(s)
+			}
+		}
+	}
+}
+
+func satbReclaimObject(s uintptr) {
+	e, _ := bmNext(endBits, s, heapBlocks*granulesPerBlock-1)
+	noscan := bmGet(noscanBits, s)
+	base := heapBase + s<<granuleShift
+	if !noscan {
+		for k := uintptr(0); k < (e+1-s)*2; k++ {
+			if !wordIsPointer(s, k) {
+				continue
+			}
+			v := *(*uintptr)(unsafe.Pointer(base + k*8))
+			if t, ok := findObject(v); ok && (bmGet(satbBits, t) || bmGet(pinBits, t)) {
+				rcQueueDec(v)
+			}
+		}
+	}
+	n := uint64(e+1-s) << granuleShift
+	satbFreedObjs++
+	satbFreedBytes += n
+	if liveBytes >= n && liveObjects > 0 {
+		liveBytes -= n
+		liveObjects--
+	}
+	rcPut(rcTable, s, 0)
+	rcBlockDirty(s / granulesPerBlock)
+	rcHide(s, e, noscan)
+	if gcVerify {
+		// A live object freed by mistake then shows as garbage, not as a stale copy.
+		for k := uintptr(0); k < (e+1-s)*2; k++ {
+			*(*uintptr)(unsafe.Pointer(base + k*8)) = uintptr(0xdeaddeaddeaddead & uint64(^uintptr(0)))
+		}
+	}
+}
+
+// satbAfterSweep runs at the end of every collection: after a trace reclaimed, the
+// growth and sticky rules start from what is live now, as after a full collection.
+func satbAfterSweep() {
+	if satbDone {
+		satbDone = false
+		rcLastFull = liveBytes
+		rcStickyNew = 0
+	}
+}
+
+// satbChoose is called by rcChooseKind with the reason it found for a full
+// collection. Where a trace can run beside the program, the growth and sticky rules
+// start one instead and the collection frees by counts.
+func satbChoose(why string) string {
+	if satbPolicy && rcWorkerCapable && (why == "growth" || why == "sticky") {
+		satbWant = true
+		return ""
+	}
+	return why
 }
 
 // satbCheck compares the trace with the stop-the-world marks of this debug build:
@@ -222,10 +318,10 @@ func satbCheck() {
 // satbMaybeStart runs at the end of a count-only pause's epoch, with the pause's
 // roots still in rootCur.
 func satbMaybeStart() {
-	if satbActive || !rcByCounts || !rcWorkerCapable || !(satbAuto || satbArm) {
+	if satbActive || !rcByCounts || !rcWorkerCapable || !(satbAuto || satbArm || satbWant) {
 		return
 	}
-	satbArm = false
+	satbArm, satbWant = false, false
 	satbActive = true
 	satbStarted++
 	if gcVerify {

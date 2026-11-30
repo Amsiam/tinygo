@@ -735,6 +735,7 @@ func rcChooseKind() {
 		why = "sticky"
 	}
 	gcForceFull = false
+	why = satbChoose(why)
 	rcWhy = why
 	rcByCounts = why == ""
 	if !rcByCounts {
@@ -758,6 +759,7 @@ func rcAfterSweep() {
 		rcLastFull = liveBytes
 		rcStickyNew = 0
 	}
+	satbAfterSweep()
 	rcPredictSurvival()
 }
 
