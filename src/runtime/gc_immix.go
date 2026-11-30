@@ -514,7 +514,7 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		if rcWorkPending() {
 			// The pending decrements may free enough: finish them and try again
 			// before collecting.
-			phaseLeftover() // a collection that follows waits for this too
+			phaseLeftover(rcQueuedDecrements()) // a collection that follows waits too
 			rcFinishLazy()
 			continue
 		}
@@ -814,7 +814,7 @@ func runGC() (freeBytes uintptr) {
 	// other threads still run: only the root scan must not see an object that is
 	// about to die. Only then is the kind of this collection chosen, so that the
 	// policy sees exact numbers.
-	phaseLeftover()
+	phaseLeftover(rcQueuedDecrements())
 	rcFinishLazy()
 
 	// The global allocator and the overflow block are abandoned; the sweep

@@ -938,11 +938,16 @@ func rcDropStalePrelogs() {
 // gcLock is held, as for the rest of this section.
 func rcWorkPending() bool { return rcLazy }
 
+// rcQueuedDecrements is how many decrements are queued.
+func rcQueuedDecrements() uintptr { return decN }
+
 // rcLazyBatch applies a share of them. The allocation slow path calls it on each
 // visit.
 func rcLazyBatch() {
 	if rcLazy {
+		start := phaseBatchStart()
 		rcLazyWork(rcBatchBudget)
+		phaseBatchEnd(start)
 	}
 }
 

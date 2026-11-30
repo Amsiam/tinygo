@@ -11,6 +11,7 @@ const rcByCounts, rcTraceOff, rcLazy = false, false, false
 
 // No lazy decrements.
 func rcWorkPending() bool             { return false }
+func rcQueuedDecrements() uintptr     { return 0 }
 func rcLazyBatch()                    {}
 func rcFinishLazy()                   {}
 func rcGrowAfterGC(freeBytes uintptr) { growAfterGC(freeBytes) }

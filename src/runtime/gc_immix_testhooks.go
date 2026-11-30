@@ -33,6 +33,14 @@ func lxrTestBatch(budget uint64) bool {
 	return pending
 }
 
+// lxrTestPending returns the number of decrements still queued.
+func lxrTestPending() uintptr {
+	gcLock.Lock()
+	n := decN
+	gcLock.Unlock()
+	return n
+}
+
 // lxrTestSetBudget sets the budget of the batches allocation slow paths do and
 // returns the old one. With 0 they do nothing; an allocation that finds no room
 // still finishes the pending decrements.
