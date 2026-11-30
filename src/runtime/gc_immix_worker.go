@@ -15,6 +15,9 @@ import "internal/task"
 // decrements pending, as finalizerRunner is: starting it allocates, so it cannot
 // happen while gcLock is held. It sleeps on a futex when the queue is empty.
 
+// rcWorkerCapable says that the build has a worker thread.
+const rcWorkerCapable = true
+
 var (
 	rcWorkerFutex   task.Futex
 	rcWorkerStarted bool // serialized by gcLock
@@ -26,9 +29,10 @@ var (
 func rcWorkerActive() bool { return rcWorkerStarted && !rcWorkerOff }
 
 // rcWorkerWake runs after a collection, with gcLock released. If decrements are
-// pending it starts the worker, the first time, and wakes it.
+// pending, or a trace has objects to scan, it starts the worker, the first time,
+// and wakes it.
 func rcWorkerWake() {
-	if !rcLazy { // read without the lock: a stale value only delays the wake
+	if !rcLazy && !satbPending() { // read without the lock: a stale value only delays the wake
 		return
 	}
 	gcLock.Lock()
@@ -47,15 +51,22 @@ func rcWorker() {
 		// Sample the futex first, so that a wake between the last look at the
 		// queue and the wait is not lost.
 		val := rcWorkerFutex.Load()
-		for {
+		for busy := true; busy; {
 			gcLock.Lock()
-			if !rcLazy || rcWorkerOff || rcBatchBudget == 0 {
-				gcLock.Unlock()
-				break
+			switch {
+			case rcWorkerOff:
+				busy = false
+			case rcLazy && rcBatchBudget != 0:
+				rcLazyBatch() // first: the next pause waits for them (R1)
+			case satbPending():
+				satbSlice(satbBudget)
+			default:
+				busy = false
 			}
-			rcLazyBatch()
 			gcLock.Unlock()
-			Gosched()
+			if busy {
+				Gosched()
+			}
 		}
 		rcWorkerFutex.Wait(val)
 	}

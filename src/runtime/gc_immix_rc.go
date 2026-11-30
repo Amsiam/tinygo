@@ -185,6 +185,7 @@ func initRC() {
 		rcPauseMarks = reserve((maxBlocks*granulesPerBlock + 63) / 64 * 8)
 	}
 	blockFlags = reserve(maxBlocks)
+	initSatb()
 }
 
 func blockFlagsOf(b uintptr) uint8     { return *(*uint8)(unsafe.Add(blockFlags, b)) }
@@ -268,6 +269,7 @@ func rcInc(s uintptr) {
 	switch c := rcGet(rcTable, s); {
 	case c == 0:
 		rcPromoted++
+		satbPromoted(s)
 		if _, known := layoutOf(s); !known && !bmGet(noscanBits, s) {
 			rcPut(rcTable, s, rcSticky) // unknown layout: sticky
 			rcStickyNew++
@@ -325,6 +327,7 @@ func rcDeath(s uintptr) {
 	rcBlockDirty(s / granulesPerBlock)
 	noscan := bmGet(noscanBits, s)
 	if !noscan {
+		satbDeath(s, e) // before its memory can change (rule S2)
 		rcQueueReferents(s, e)
 	}
 	if rcByCounts && !bmGet(pinBits, s) {
@@ -472,6 +475,7 @@ func rcEpoch() {
 	for i := uintptr(0); i < rootPrevN; i++ {
 		rcQueueDec(heapBase + *(*uintptr)(unsafe.Add(rootPrev, i*8))<<granuleShift)
 	}
+	satbAtPause() // the old values are still counted: rule S1, and the trace may end
 	rcQueueOldValues(0, rcLogDone)
 	phase(phaseEpochDec)
 	if rcLazyEpoch {
@@ -486,6 +490,8 @@ func rcEpoch() {
 	if gcVerify && !rcLazyEpoch {
 		rcVerify()
 	}
+	satbMaybeStart()
+
 	// This epoch's roots are decremented in the next one.
 	rootPrev, rootCur = rootCur, rootPrev
 	rootPrevN, rootCurN = rootCurN, 0
@@ -731,6 +737,9 @@ func rcChooseKind() {
 	gcForceFull = false
 	rcWhy = why
 	rcByCounts = why == ""
+	if !rcByCounts {
+		satbCancel() // a full collection frees by its own marks
+	}
 	rcTraceOff = rcByCounts && !gcVerify
 	if rcByCounts {
 		rcCountOnlyN++
