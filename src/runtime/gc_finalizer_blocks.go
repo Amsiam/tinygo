@@ -71,3 +71,7 @@ func finalizerObjectFreed(addr uintptr) bool {
 
 // finalizerFinishMark marks everything reachable from newly marked objects.
 func finalizerFinishMark() { finishMark() }
+
+// rcWorkerWake is called by the code shared with the Immix collector, which has
+// a worker thread for -gc=lxr; these collectors have none.
+func rcWorkerWake() {}
