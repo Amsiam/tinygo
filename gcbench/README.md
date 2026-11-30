@@ -419,3 +419,56 @@ pauses are about the same or shorter. No value raises mean peak RSS by more than
   10% in mean p95 in 25% to 36% of random splits. This decided nothing, since every
   smaller value failed on runtime.
 * Full collections change only on mapcache: 4 instead of 3 at 1 and 2 MiB.
+
+## Lazy decrements and the batch size (step S3.2)
+
+Since S3.1 (a6c90eba), `-gc=lxr` applies a collection's decrements after the pause,
+in batches that allocation slow paths run (1024 units by default). S3.2 measures
+batches of 256, 1024 and 4096. Variants: S2 is the `-gc=lxr` runtime of fb255a7b,
+which applies all decrements in the pause. The others are the runtime of 1965c0ef,
+where only `gcLazyBudget` differs. immix is also from 1965c0ef. One compiler built
+all of them. 30 interleaved rounds. For mapcache and bintrees 30 more rounds were
+added, because the rule below says to add them when a deciding 95% interval contains
+the limit (b4096 on mapcache). Same checksums everywhere, no failed runs. Runtime and
+peak RSS come from release builds, the rest from `-tags=gcphases` builds (their
+runtime was 0.97 to 1.05 of the release one). Percentiles are pooled over runs, and
+each run's first pause is left out.
+
+Runtime, mean ms (ratio to S2, 95% bootstrap interval):
+
+| benchmark | immix | S2 | 256 | 1024 | 4096 |
+|---|---|---|---|---|---|
+| bintrees | 1224 | 765 | 768 (1.00 [0.99, 1.02]) | 773 (1.01 [0.99, 1.03]) | 778 (1.02 [0.99, 1.04]) |
+| mapcache | 1076 | 1514 | 1734 (**1.15** [1.10, 1.19]) | 1719 (**1.14** [1.09, 1.19]) | 1693 (**1.12** [1.07, 1.17]) |
+| jsonloop | 1011 | 1163 | 1169 (1.01) | 1157 (1.00) | 1166 (1.00) |
+| prodcons | 1312 | 1608 | 1625 (1.01) | 1602 (1.00) | 1620 (1.01) |
+
+Peak RSS is within 0.2% of S2 in every case.
+
+Pauses, S2 → 1024 (256 and 4096 are within 0.3 ms of 1024 on every p50 and p95):
+
+| benchmark | pause p50 ms | pause p95 ms | pause plus leftover work per run, ms | pauses starting with work left |
+|---|---|---|---|---|
+| bintrees | 0.14 → 0.13 | 14.8 → 8.4 | 219 → 140 | 1.2% |
+| mapcache | 8.0 → 6.3 | 14.8 → 11.4 | 295 → 243 | 3.8% |
+| jsonloop | 0.13 → 0.11 | 0.22 → 0.20 | 8.2 → 7.6 | 3.8% |
+| prodcons | 1.4 → 0.73 | 2.3 → 1.3 | 179 → 102 | 0.8% |
+
+* Every pause that started with work left was a retry: the same allocation failed
+  again right after a collection, before any batch could run. No batch size can
+  change these.
+* Batches (p95 / worst, us): 256: 12–34 / 2057; 1024: 34–129 / 2485; 4096:
+  39–434 / 2494. Worst batches of about 2 ms occur at every size. At 256, bintrees had
+  720 allocations over 60 runs that had to finish all the queued decrements (up to
+  6.8 ms); 1024 and 4096 had 60, all under 10 us.
+* Barrier slow paths: about 1,300 per ms on mapcache and 300 on prodcons, near zero
+  elsewhere. Reclaimed objects: 28% young on mapcache (72% by decrements), 88% to
+  99.8% young elsewhere; the full trace reclaimed 0.0%. No stuck counts.
+
+**Choice.** The rule, written before measuring: among the sizes that keep every
+benchmark within 5% of S2's runtime, take the smallest that leaves work over in at
+most 5% of pauses; if no size keeps the runtime within 5%, stop for a decision.
+**No size does**: mapcache is 12% to 15% slower. The default stays 1024 until that
+is decided. (S3.1's profile at 1024 found that mapcache sweeps about twice as many
+blocks as before: the allocator sweeps new blocks while decrements are pending, then
+sweeps them again once the queue empties. 256 and 4096 were not profiled.)
