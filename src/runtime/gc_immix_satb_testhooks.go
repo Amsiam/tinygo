@@ -1,8 +1,8 @@
-//go:build gc.immix && gcbarrier && gc.lxr && gcsatb && gctesthooks
+//go:build gc.immix && gcbarrier && gc.lxr && !gcnosatb && gctesthooks
 
 package runtime
 
-// Test-only hooks for the concurrent trace (-tags=gcsatb,gctesthooks), reached by
+// Test-only hooks for the concurrent trace (on unless -tags=gcnosatb; with gctesthooks), reached by
 // the tests with go:linkname. They decide when a trace starts and how far it goes,
 // so that the program's steps and the trace's work happen in the same order in
 // every run.

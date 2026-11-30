@@ -1,12 +1,13 @@
-//go:build gc.immix && gcbarrier && gc.lxr && gcsatb
+//go:build gc.immix && gcbarrier && gc.lxr && !gcnosatb
 
 package runtime
 
 import "unsafe"
 
 // The snapshot-at-the-beginning trace of -gc=lxr (step S5.1, DESIGN.md section 14.9;
-// LXR paper, sections 3.2.2 and 3.3). Selected with -tags=gcsatb; in this step
-// nothing uses its result except the debug check below.
+// LXR paper, sections 3.2.2 and 3.3). On by default for -gc=lxr with the threads
+// scheduler (S5.3 measured it; -tags=gcnosatb leaves it out). In S5.1 only the
+// debug check used its result; since S5.2 it reclaims what counting cannot free.
 //
 // A trace starts in a count-only pause, seeded with the pause's roots (the objects
 // the root scan hit; their counts are at least 1 by then). The worker thread goes on

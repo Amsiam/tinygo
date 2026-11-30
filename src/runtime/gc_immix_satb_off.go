@@ -1,8 +1,8 @@
-//go:build gc.immix && gcbarrier && gc.lxr && !gcsatb
+//go:build gc.immix && gcbarrier && gc.lxr && gcnosatb
 
 package runtime
 
-// Without -tags=gcsatb there is no concurrent trace (step S5.1).
+// With -tags=gcnosatb there is no concurrent trace (step S5.1).
 
 func initSatb()                    {}
 func satbPending() bool            { return false }
