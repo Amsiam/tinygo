@@ -339,6 +339,7 @@ func allocSmall(a *task.GCAlloc, size uintptr) uintptr {
 		a.Ptr += size
 		return p
 	}
+	fragTail(a.Limit-a.Ptr, size)
 	if size > lineSize {
 		// Medium object that doesn't fit the hole: overflow allocation.
 		if ovfPtr+size > ovfLimit {
@@ -355,6 +356,7 @@ func allocSmall(a *task.GCAlloc, size uintptr) uintptr {
 						a.Ptr += size
 						return p
 					}
+					fragSkip(a.Limit - a.Ptr)
 				}
 				return 0
 			}
@@ -366,6 +368,7 @@ func allocSmall(a *task.GCAlloc, size uintptr) uintptr {
 		}
 		p := ovfPtr
 		ovfPtr += size
+		fragOverflow(size)
 		return p
 	}
 	for nextHole(a) {
@@ -374,6 +377,7 @@ func allocSmall(a *task.GCAlloc, size uintptr) uintptr {
 			a.Ptr += size
 			return p
 		}
+		fragSkip(a.Limit - a.Ptr)
 	}
 	return 0
 }
@@ -932,8 +936,10 @@ func runGC() (freeBytes uintptr) {
 		barrierEpochEnd()
 	}
 	phase(phaseEpochEnd)
+	fragSample()
 	gcResumeWorld()
 	phaseEnd()
+	fragPrint()
 	gcCause = causeCall
 	return freeBytes
 }
