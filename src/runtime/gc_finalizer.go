@@ -324,6 +324,7 @@ func finalizerPressureGC() bool {
 	gcLock.Lock()
 	runGC()
 	gcLock.Unlock()
+	rcWorkerWake()
 	if finalizersQueued {
 		finalizersQueued = false
 		wakeFinalizer()

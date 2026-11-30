@@ -18,7 +18,16 @@ func lxrTestCollect() bool {
 	runGC()
 	countOnly := rcByCounts
 	gcLock.Unlock()
+	rcWorkerWake()
 	return countOnly
+}
+
+// lxrTestWorker switches the worker that applies the lazy decrements (step S4) on or
+// off. The tests that need the decrements to wait for them switch it off.
+func lxrTestWorker(on bool) {
+	gcLock.Lock()
+	rcWorkerOff = !on
+	gcLock.Unlock()
 }
 
 // lxrTestBatch does about budget units of the pending lazy decrements, as an

@@ -505,7 +505,7 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		gcCause = causeSurvival
 		rcGrowAfterGC(runGC())
 		ranGC = true
-	} else if !forceGC {
+	} else if !forceGC && !rcWorkerActive() {
 		// -gc=lxr applies a share of the last collection's decrements on each
 		// visit (lazy decrements).
 		rcLazyBatch()
@@ -566,6 +566,7 @@ func allocSlow(a *task.GCAlloc, size, rounded uintptr, layout unsafe.Pointer, fo
 		finalizersQueued = false
 		wakeFinalizer()
 	}
+	rcWorkerWake()
 
 	return unsafe.Pointer(addr)
 }
