@@ -940,6 +940,7 @@ func runGC() (freeBytes uintptr) {
 	gcResumeWorld()
 	phaseEnd()
 	fragPrint()
+	parPrint()
 	gcCause = causeCall
 	return freeBytes
 }

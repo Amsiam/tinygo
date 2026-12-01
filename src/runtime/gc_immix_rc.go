@@ -172,6 +172,7 @@ func initRC() {
 	rootCur = reserve(rcQueueCap * 8)
 	rootPrev = reserve(rcQueueCap * 8)
 	promoteQ = reserve(rcQueueCap * 8)
+	initPar()
 	// The decrement queue is empty when it receives an epoch's decrements: at most
 	// one old value per heap word (the log's bound) and one root per granule. Then,
 	// while it is emptied, it receives the references of the objects that die, and
@@ -278,6 +279,7 @@ func rcInc(s uintptr) {
 			rcPut(rcTable, s, 1)
 		}
 		rcPush(promoteQ, &promoteN, s)
+		parPushed()
 	case c < rcSticky:
 		rcPut(rcTable, s, c+1)
 		if c+1 == rcSticky {
@@ -428,8 +430,10 @@ func rcDrainPromote() {
 		liveObjects++
 		rcPromotedBytes += size // survivors, for the survival trigger
 		barrierObjectLive(s, e)
+		parPopped(e + 1 - s)
 		rcScanFields(s, rcOpInc)
 	}
+	parDrained()
 }
 
 // rcAllWork is the budget that empties the queue.
@@ -460,6 +464,7 @@ func rcEpoch() {
 		rcInc(s)
 	}
 	phase(phaseEpochRoots)
+	parNoteInputs(uintptr(barrierTop), rootCurN)
 	rcLogDone = rcLogProcess(0)
 	phase(phaseEpochLog)
 
