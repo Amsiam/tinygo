@@ -2,6 +2,8 @@
 
 package runtime
 
+import "unsafe"
+
 // Test-only hooks for the concurrent trace (on unless -tags=gcnosatb; with gctesthooks), reached by
 // the tests with go:linkname. They decide when a trace starts and how far it goes,
 // so that the program's steps and the trace's work happen in the same order in
@@ -63,6 +65,30 @@ func lxrTestSatbPolicy(on bool) {
 func lxrTestSatbFreed() (objects, bytes uint64) {
 	gcLock.Lock()
 	objects, bytes = satbFreedObjs, satbFreedBytes
+	gcLock.Unlock()
+	return
+}
+
+// lxrTestUnderflow returns how many decrements so far found an object whose count
+// was already 0 (a decrement that arrived after the object was reclaimed).
+func lxrTestUnderflow() uint64 {
+	gcLock.Lock()
+	n := rcUnderflow
+	gcLock.Unlock()
+	return n
+}
+
+// lxrTestSatbQueued reports whether the object p refers to is marked by the trace and
+// whether it still waits on the mark stack to be scanned.
+func lxrTestSatbQueued(p unsafe.Pointer) (marked, queued bool) {
+	gcLock.Lock()
+	s := (uintptr(p) - heapBase) >> granuleShift
+	marked = bmGet(satbBits, s)
+	for i := uintptr(0); i < satbTop; i++ {
+		if *(*uintptr)(unsafe.Add(satbStack, i*8)) == s {
+			queued = true
+		}
+	}
 	gcLock.Unlock()
 	return
 }

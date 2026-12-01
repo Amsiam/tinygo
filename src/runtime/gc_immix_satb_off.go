@@ -11,6 +11,7 @@ func satbPromoted(s uintptr)       {}
 func satbDeath(s, e uintptr)       {}
 func satbCancel()                  {}
 func satbAtPause()                 {}
+func satbFinish()                  {}
 func satbMaybeStart()              {}
 func satbAfterSweep()              {}
 func satbChoose(why string) string { return why }

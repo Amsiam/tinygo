@@ -23,9 +23,11 @@ import "unsafe"
 //	S2  an object that dies (count 0) marks what its fields refer to, before it is
 //	    hidden: the trace can no longer read them from it;
 //	S3  an object that is promoted (count 0 to 1) while a trace runs is marked: it
-//	    was allocated after the snapshot, and counts as live for this trace.
+//	    was allocated after the snapshot, and counts as live for this trace;
+//	S4  the roots of a pause are marked before the trace may finish at it (found
+//	    by a load test in S5.3: see satbAtPause).
 //
-// The trace can only be finished at a pause, after that pause's S1: until then
+// The trace can only be finished at a pause, after that pause's S1 and S4: until then
 // an overwritten value that the trace has not seen is still in the log.
 //
 // Marks are kept apart from markBits, which the stop-the-world trace and the debug
@@ -37,16 +39,17 @@ import "unsafe"
 // as a rare crash. Marking needs no atomics for the same reason.
 
 var (
-	satbBits   unsafe.Pointer // one bit per granule: marked by the trace
-	satbStack  unsafe.Pointer // []uintptr, marked objects not yet scanned
-	satbSnap   unsafe.Pointer // debug builds: the stop-the-world marks at the start
-	satbTop    uintptr
-	satbActive bool
-	satbAuto   bool   // start a trace at every count-only pause that has none (tests)
-	satbArm    bool   // start one at the next, once (tests)
-	satbWant   bool   // the policy asks for one: the growth or sticky rule fired
-	satbPolicy = true // the policy may ask (tests switch it off)
-	satbDone   bool   // a trace finished and reclaimed in this pause
+	satbBits      unsafe.Pointer // one bit per granule: marked by the trace
+	satbStack     unsafe.Pointer // []uintptr, marked objects not yet scanned
+	satbSnap      unsafe.Pointer // debug builds: the stop-the-world marks at the start
+	satbTop       uintptr
+	satbActive    bool
+	satbAuto      bool   // start a trace at every count-only pause that has none (tests)
+	satbArm       bool   // start one at the next, once (tests)
+	satbWant      bool   // the policy asks for one: the growth or sticky rule fired
+	satbPolicy    = true // the policy may ask (tests switch it off)
+	satbDone      bool   // a trace finished and reclaimed in this pause
+	satbFinishing bool   // the trace is finished and reclaims after this pause's decrements
 
 	satbFreedObjs, satbFreedBytes uint64  // objects the trace reclaimed
 	satbBudget                    = 16384 // words one slice scans
@@ -160,14 +163,25 @@ func satbEnd() {
 }
 
 // satbAtPause runs in every pause, after the increments and before any decrement:
-// rule S1, then the decision that the trace is finished. The old values are still
-// counted at this point.
+// rules S1 and S4, then the decision that the trace is finished. The old values are
+// still counted at this point.
+//
+//	S4  the pause's roots are marked: an object a root refers to is reachable now
+//	    whatever the trace saw (a stack word may refer to an object the trace found
+//	    unreachable at its start: a stale word, or one in a part of the stack that
+//	    was not live then), and every root holds a count that is only given back one
+//	    pause later. Reclaiming such an object would leave that decrement for
+//	    memory that may belong to another object by then. If marking a root finds
+//	    work, the trace is not finished at this pause.
 func satbAtPause() {
 	if !satbActive {
 		return
 	}
 	for i := uintptr(0); i < rcLogDone; i++ {
 		satbMarkValue(barrierEntryAt(i).old)
+	}
+	for i := uintptr(0); i < rootCurN; i++ {
+		satbMark(*(*uintptr)(unsafe.Add(rootCur, i*8)))
 	}
 	if satbTop != 0 {
 		return // the worker has not scanned everything: go on after the pause
@@ -176,12 +190,24 @@ func satbAtPause() {
 	if gcVerify {
 		satbCheck()
 	}
-	satbReclaim()
-	satbDone = true
+	satbFinishing = true
 	// Everything this pause queues is applied before the world runs again: no
 	// decrement may be left that refers to an object just reclaimed, whose memory
 	// the allocator could hand out again before it is applied.
 	rcLazyEpoch = false
+}
+
+// satbFinish runs in the same pause, after its decrements were applied: reclaiming
+// only now means that none of them (the roots of the pause before, the old values,
+// the references of objects that died) is left to reach an object that is gone.
+func satbFinish() {
+	if !satbFinishing {
+		return
+	}
+	satbFinishing = false
+	satbReclaim()
+	rcDrainDecrements(rcAllWork) // what the reclaimed objects held
+	satbDone = true
 	if gcStats {
 		println("gc satb: trace complete: reclaimed", uint(satbFreedObjs), "objects", uint(satbFreedBytes), "bytes in all; marked", uint(satbMarked), "objects in all;",
 			"snapshot check", uint(satbCheckedA), "objects,", uint(satbBadA), "missed;",

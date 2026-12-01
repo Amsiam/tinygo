@@ -485,6 +485,7 @@ func rcEpoch() {
 	} else {
 		rcDrainDecrements(rcAllWork)
 	}
+	satbFinish()
 	phase(phaseDrain)
 
 	if gcVerify && !rcLazyEpoch {
