@@ -4,6 +4,7 @@
 // despite the //go:build line above.
 
 #include <stdint.h>
+#include <time.h>
 #include <string.h>
 
 #include <gc/gc_mark.h>
@@ -82,6 +83,19 @@ static void GC_CALLBACK callback(void) {
 }
 
 static void GC_CALLBACK warn_proc(const char *msg, GC_word arg) {
+}
+
+// Pause measurement (only referenced from Go when built with -tags=gcstats, see gc_boehm_stats.go).
+extern void tinygo_runtime_bdwgc_event(int event, int64_t ns);
+
+static void GC_CALLBACK on_collection_event(GC_EventType event) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    tinygo_runtime_bdwgc_event((int)event, (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec);
+}
+
+void tinygo_runtime_bdwgc_stats_init(void) {
+    GC_set_on_collection_event(on_collection_event);
 }
 
 void tinygo_runtime_bdwgc_init(void) {

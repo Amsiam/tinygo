@@ -56,6 +56,7 @@ var (
 
 func initHeap() {
 	libgc_init()
+	gcStatsBoehmInit()
 
 	// Call GC_set_push_other_roots(gcCallback) in C because of function
 	// signature differences that do matter in WebAssembly.

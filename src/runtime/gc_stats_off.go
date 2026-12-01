@@ -8,3 +8,5 @@ package runtime
 func gcStatsNow() int64 { return 0 }
 
 func gcStatsRecord(start, markDone, end int64) {}
+
+func gcStatsBoehmInit() {}
