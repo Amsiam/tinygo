@@ -605,6 +605,8 @@ func runGC() (freeBytes uintptr) {
 		println("running collection cycle...")
 	}
 
+	statsStart := gcStatsNow()
+
 	// Mark phase: mark all reachable objects, recursively.
 	gcMarkReachable()
 
@@ -648,10 +650,12 @@ func runGC() (freeBytes uintptr) {
 	// If we're using threads, resume all other threads before starting the
 	// sweep.
 	gcResumeWorld()
+	statsMarkDone := gcStatsNow()
 
 	// Sweep phase: free all non-marked objects and unmark marked objects for
 	// the next collection cycle. This also rebuilds the free ranges list.
 	freeBytes = sweep()
+	gcStatsRecord(statsStart, statsMarkDone, gcStatsNow())
 
 	// Show how much has been sweeped, for debugging.
 	if gcDebug {
