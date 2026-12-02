@@ -43,6 +43,7 @@ const (
 	immixRegionStep    = 1 << 20                // commit step for metadata regions
 	immixMinReserve    = 256 << 20              // give up below this much address space
 	immixMinTrigger    = 4 << 20                // first collection after 4 MiB of allocation
+	immixHoleScan      = 256                    // holes looked at when a medium object needs one
 	immixHolesPerBlock = immixLinesPerBlock / 2 // most holes a block can have
 )
 
@@ -320,12 +321,19 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 		return immixInit(th, p, total, hdr, lay, size)
 	}
 	if total <= immixMaxSmall {
+		// Immix (PLDI 2008, p. 4): a medium object goes in the current hole if it fits, otherwise
+		// in the overflow block. Without the first step the free lines left in a thread's hole
+		// are wasted whenever medium objects are common.
+		if p := th.cursor; p+total <= th.limit {
+			th.cursor = p + total
+			return immixInit(th, p, total, hdr, lay, size)
+		}
 		p := th.ovfCursor
 		if p+total <= th.ovfLimit {
 			th.ovfCursor = p + total
 			return immixInit(th, p, total, hdr, lay, size)
 		}
-		immixRefillOverflow(th)
+		immixRefillOverflow(th, total)
 		p = th.ovfCursor
 		th.ovfCursor = p + total
 		return immixInit(th, p, total, hdr, lay, size)
@@ -374,12 +382,44 @@ func immixRefillSmall(th *immixThread) {
 	}
 }
 
-// immixRefillOverflow gives the thread a whole free block for medium-sized objects.
-func immixRefillOverflow(th *immixThread) {
+// immixTakeHoleFit removes from the hole queue the first hole of at least n lines, looking at no more
+// than immixHoleScan entries, and returns its bounds. Called with gcLock held.
+func immixTakeHoleFit(n uintptr) (start, end uintptr, ok bool) {
+	limit := immixHoleTail
+	if limit-immixHoleHead > immixHoleScan {
+		limit = immixHoleHead + immixHoleScan
+	}
+	for i := immixHoleHead; i < limit; i++ {
+		h := *(*uint64)(unsafe.Pointer(immixHoles.base + i*8))
+		if uintptr(h)&0xff < n {
+			continue
+		}
+		// Swap the head entry into the slot and drop the head: the queue is not ordered.
+		head := (*uint64)(unsafe.Pointer(immixHoles.base + immixHoleHead*8))
+		*(*uint64)(unsafe.Pointer(immixHoles.base + i*8)) = *head
+		immixHoleHead++
+		start = immixBlockAddr(uintptr(h>>16)) + (uintptr(h>>8)&0xff)<<immixLineShift
+		return start, start + (uintptr(h)&0xff)<<immixLineShift, true
+	}
+	return 0, 0, false
+}
+
+// immixRefillOverflow gives the thread room for a medium object of the given total size: a whole
+// free block, or, when none is left under the heap limit, a hole that fits (a last resort: the paper
+// takes blocks only, because searching holes wastes them; here it only runs where the alternative
+// is stopping with out of memory).
+func immixRefillOverflow(th *immixThread, total uintptr) {
 	gcLock.Lock()
 	collected := immixMaybeCollect(0)
 	blk, dirty, ok := immixTakeBlocks(1)
 	for !ok {
+		if start, end, found := immixTakeHoleFit((total + immixLineSize - 1) >> immixLineShift); found {
+			immixAllocSince += end - start
+			th.ovfCursor, th.ovfLimit, th.ovfStart = start, end, start
+			gcLock.Unlock()
+			immixClearRange(start, end)
+			return
+		}
 		collected = immixHeapFull(collected)
 		blk, dirty, ok = immixTakeBlocks(1)
 	}
