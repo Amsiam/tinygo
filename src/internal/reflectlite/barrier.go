@@ -4,6 +4,8 @@ package reflectlite
 
 import "unsafe"
 
+const barrierEnabled = true
+
 // Bulk write barrier for reflection's untyped copies; see runtime/gc_barrier_copy.go.
 
 //go:linkname gcWriteBarrierBulk runtime.gcWriteBarrierBulk

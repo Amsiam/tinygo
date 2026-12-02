@@ -9,6 +9,10 @@ import "unsafe"
 // the call sites ask for the barrier first (docs/kb/barrier-store-sites.md, section 5.1). Without the build
 // tag gc.barrier the same names exist as empty functions (gc_barrier_none.go) and cost nothing.
 
+// gcBarrierEnabled is a constant so that the call sites compile to nothing, arguments included (loads and
+// nil checks of an argument expression would otherwise stay in stock builds), when the tag is off.
+const gcBarrierEnabled = true
+
 // layoutHasPointers reports whether data of the given layout can contain pointers. An inline layout (bit 0
 // set) has the pointer mask above the size field; anything else (nil, Conservative, a global bitmap) is
 // assumed to.

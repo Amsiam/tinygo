@@ -193,7 +193,9 @@ func hashmapClear(m *hashmap) {
 
 			// Clear the keys and values in the bucket so that the GC won't pin
 			// these allocations.
-			barrierBulkSized(unsafe.Add(unsafe.Pointer(bucket), unsafe.Sizeof(hashmapBucket{})), bucketSize-unsafe.Sizeof(hashmapBucket{}))
+			if gcBarrierEnabled {
+				barrierBulkSized(unsafe.Add(unsafe.Pointer(bucket), unsafe.Sizeof(hashmapBucket{})), bucketSize-unsafe.Sizeof(hashmapBucket{}))
+			}
 			memzero(unsafe.Add(unsafe.Pointer(bucket), unsafe.Sizeof(hashmapBucket{})), bucketSize-unsafe.Sizeof(hashmapBucket{}))
 
 			// Move on to the next bucket in the chain.
@@ -351,7 +353,9 @@ func hashmapStoreKey(m *hashmap, slotKey, key unsafe.Pointer) {
 		memcpy(p, key, m.keySize)
 		*(*unsafe.Pointer)(slotKey) = p
 	} else {
-		barrierBulk(slotKey, m.keySize, hashmapType(m).keyLayout)
+		if gcBarrierEnabled {
+			barrierBulk(slotKey, m.keySize, hashmapType(m).keyLayout)
+		}
 		memcpy(slotKey, key, m.keySize)
 	}
 }
@@ -369,11 +373,15 @@ func hashmapStoreValue(m *hashmap, slotValue, value unsafe.Pointer) {
 			p = alloc(m.valueSize, hashmapType(m).valueLayout)
 			*(*unsafe.Pointer)(slotValue) = p
 		} else {
-			barrierBulk(p, m.valueSize, hashmapType(m).valueLayout) // overwrites the existing backing
+			if gcBarrierEnabled { // overwrites the existing backing
+				barrierBulk(p, m.valueSize, hashmapType(m).valueLayout)
+			}
 		}
 		memcpy(p, value, m.valueSize)
 	} else {
-		barrierBulk(slotValue, m.valueSize, hashmapType(m).valueLayout)
+		if gcBarrierEnabled {
+			barrierBulk(slotValue, m.valueSize, hashmapType(m).valueLayout)
+		}
 		memcpy(slotValue, value, m.valueSize)
 	}
 }
@@ -426,7 +434,17 @@ func hashmapCopy(m *hashmap, sizeBits uint8) hashmap {
 	var key = alloc(m.keySize, hashmapType(m).keyLayout)
 	var value = alloc(m.valueSize, hashmapType(m).valueLayout)
 
-	for hashmapNext(m, &it, key, value) {
+	for {
+		// key and value are reused: hashmapNext overwrites what the previous iteration left in them.
+		if gcBarrierEnabled {
+			barrierBulk(key, m.keySize, hashmapType(m).keyLayout)
+		}
+		if gcBarrierEnabled {
+			barrierBulk(value, m.valueSize, hashmapType(m).valueLayout)
+		}
+		if !hashmapNext(m, &it, key, value) {
+			break
+		}
 		h := n.keyHash(key, uintptr(n.keySize), n.seed)
 		hashmapSet(&n, key, value, h)
 	}
@@ -497,11 +515,15 @@ func hashmapDelete(m *hashmap, key unsafe.Pointer, hash uint32) {
 					bucket.tophash[i] = 0
 					// Zero out the slot so the GC won't pin the allocations.
 					keySlotSize := hashmapKeySlotSize(m)
-					barrierBulkSized(slotKey, keySlotSize)
+					if gcBarrierEnabled {
+						barrierBulkSized(slotKey, keySlotSize)
+					}
 					memzero(slotKey, keySlotSize)
 					slotValue := hashmapSlotValue(m, bucket, i)
 					valueSlotSize := hashmapValueSlotSize(m)
-					barrierBulkSized(slotValue, valueSlotSize)
+					if gcBarrierEnabled {
+						barrierBulkSized(slotValue, valueSlotSize)
+					}
 					memzero(slotValue, valueSlotSize)
 					m.count--
 					return

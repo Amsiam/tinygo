@@ -192,7 +192,9 @@ func (ch *channel) bufferPush(value unsafe.Pointer) {
 		ch.bufHead = 0
 	}
 
-	barrierBulkSized(elemAddr, ch.elementSize)
+	if gcBarrierEnabled {
+		barrierBulkSized(elemAddr, ch.elementSize)
+	}
 	memcpy(elemAddr, value, ch.elementSize)
 }
 
@@ -211,7 +213,9 @@ func (ch *channel) bufferPop(value unsafe.Pointer) {
 	memcpy(value, elemAddr, ch.elementSize)
 
 	// Zero the value to allow the GC to collect it.
-	barrierBulkSized(elemAddr, ch.elementSize)
+	if gcBarrierEnabled {
+		barrierBulkSized(elemAddr, ch.elementSize)
+	}
 	memzero(elemAddr, ch.elementSize)
 }
 

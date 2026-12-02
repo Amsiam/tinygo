@@ -34,9 +34,13 @@ func Swapper(slice interface{}) func(i, j int) {
 		val1 := unsafe.Add(header.data, uintptr(i)*size)
 		val2 := unsafe.Add(header.data, uintptr(j)*size)
 		memcpy(tmp, val1, size)
-		barrierBulkSized(val1, size)
+		if barrierEnabled {
+			barrierBulkSized(val1, size)
+		}
 		memcpy(val1, val2, size)
-		barrierBulkSized(val2, size)
+		if barrierEnabled {
+			barrierBulkSized(val2, size)
+		}
 		memcpy(val2, tmp, size)
 	}
 }

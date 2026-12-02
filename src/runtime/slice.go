@@ -18,7 +18,9 @@ func sliceAppend(srcBuf, elemsBuf unsafe.Pointer, srcLen, srcCap, elemsLen, elem
 
 		// Append the new elements in-place. They overwrite whatever the spare capacity held (stale
 		// pointers if the slice was cut short earlier), so this is not an initialising store.
-		barrierBulk(unsafe.Add(srcBuf, srcLen*elemSize), elemsLen*elemSize, layout)
+		if gcBarrierEnabled {
+			barrierBulk(unsafe.Add(srcBuf, srcLen*elemSize), elemsLen*elemSize, layout)
+		}
 		memmove(unsafe.Add(srcBuf, srcLen*elemSize), elemsBuf, elemsLen*elemSize)
 	}
 
