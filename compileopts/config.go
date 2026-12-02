@@ -577,9 +577,6 @@ func (c *Config) ExtraFiles() []string {
 	if c.GC() == "boehm" && !slices.Contains(files, "src/runtime/gc_boehm.c") {
 		files = append(slices.Clone(files), "src/runtime/gc_boehm.c")
 	}
-	if c.GC() == "immix" && !slices.Contains(files, "src/runtime/gc_immix.c") {
-		files = append(slices.Clone(files), "src/runtime/gc_immix.c")
-	}
 	return files
 }
 

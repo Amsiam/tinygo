@@ -141,6 +141,7 @@ func taskExited(t *Task) {
 
 func exit(t *Task) bool {
 	exitSynctest(t)
+	gcThreadExit(t)
 
 	// Remove from the queue.
 	// TODO: this can be made more efficient by using a doubly linked list.
