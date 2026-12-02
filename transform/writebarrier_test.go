@@ -10,7 +10,17 @@ import (
 func TestInsertWriteBarriers(t *testing.T) {
 	t.Parallel()
 	testTransform(t, "testdata/writebarrier", func(mod llvm.Module) {
-		if _, err := transform.InsertWriteBarriers(mod, "noop"); err != nil {
+		if _, err := transform.InsertWriteBarriers(mod, "noop", true); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestInsertWriteBarriersInit is the same input with initialising stores instrumented (the default).
+func TestInsertWriteBarriersInit(t *testing.T) {
+	t.Parallel()
+	testTransform(t, "testdata/writebarrier-init", func(mod llvm.Module) {
+		if _, err := transform.InsertWriteBarriers(mod, "noop", false); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -30,7 +40,7 @@ func TestWriteBarrierStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer mod.Dispose()
-	stats, err := transform.InsertWriteBarriers(mod, "noop")
+	stats, err := transform.InsertWriteBarriers(mod, "noop", true)
 	if err != nil {
 		t.Fatal(err)
 	}

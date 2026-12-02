@@ -37,6 +37,7 @@ type Options struct {
 	GC                      string
 	GCBarrier               string // write barrier mode: none (default), noop, check, full
 	PrintGCBarrierStats     bool   // print what the write barrier pass inserted to stderr
+	GCBarrierSkipInit       bool   // leave stores into a just-allocated object without a barrier (unsound with signal-stopped threads, see D-015)
 	PanicStrategy           string
 	PanicUnwind             string
 	Scheduler               string

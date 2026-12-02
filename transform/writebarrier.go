@@ -43,7 +43,8 @@ type WriteBarrierStats struct {
 	Bulk         int // tagged memcpy, memmove, memset calls
 	SkippedStack int // pointer stores into allocas
 	SkippedGlobl int // pointer stores into global variables (roots)
-	SkippedInit  int // pointer stores into an object allocated just before, with no call in between
+	InitStores   int // pointer stores into an object allocated just before, with no call in between
+	SkippedInit  int // of those, the ones left without a barrier (only with skipInit)
 	UntypedBulk  int // llvm.memcpy/memmove/memset calls without the tag: not instrumented
 	RuntimeBulk  int // calls of runtime.memcpy, memmove, memzero: untyped, not instrumented
 }
@@ -52,8 +53,8 @@ type WriteBarrierStats struct {
 func (s WriteBarrierStats) Total() int { return s.Stores + s.Atomics + s.Bulk }
 
 func (s WriteBarrierStats) String() string {
-	return fmt.Sprintf("barrier sites %d (stores %d covering %d pointer words, atomics %d, bulk %d); skipped: stack %d, global %d, init %d; not instrumented: untagged bulk %d, runtime memcpy/memmove/memzero calls %d",
-		s.Total(), s.Stores, s.StoreSlots, s.Atomics, s.Bulk, s.SkippedStack, s.SkippedGlobl, s.SkippedInit, s.UntypedBulk, s.RuntimeBulk)
+	return fmt.Sprintf("barrier sites %d (stores %d covering %d pointer words, atomics %d, bulk %d); skipped: stack %d, global %d, init %d (of %d initialising stores); not instrumented: untagged bulk %d, runtime memcpy/memmove/memzero calls %d",
+		s.Total(), s.Stores, s.StoreSlots, s.Atomics, s.Bulk, s.SkippedStack, s.SkippedGlobl, s.SkippedInit, s.InitStores, s.UntypedBulk, s.RuntimeBulk)
 }
 
 // Opcodes that go-llvm has no constant for; the values are the LLVMOpcode enum of llvm-c/Core.h.
@@ -74,8 +75,9 @@ const (
 
 // InsertWriteBarriers adds barrier calls to every function of the module. mode is the value of
 // -gc-barrier and must not be "none" (the caller does not run the pass then, which keeps the output
-// identical to a build without the option). It returns what it found.
-func InsertWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error) {
+// identical to a build without the option). skipInit leaves initialising stores without a barrier. It
+// returns what it found.
+func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarrierStats, error) {
 	var stats WriteBarrierStats
 	barrier := mod.NamedFunction(writeBarrierFunc)
 	bulk := mod.NamedFunction(writeBarrierBulkFunc)
@@ -139,8 +141,17 @@ func InsertWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error
 						stats.SkippedGlobl++
 						continue
 					case destFresh:
-						stats.SkippedInit++
-						continue
+						// Sound only if no collection can begin between the allocation and this
+						// store. Threads are stopped by signals at any instruction under
+						// -scheduler=threads, so a pause could promote the new object with this field
+						// still zero and the skipped store would then install an uncounted pointer.
+						// Off by default (-gc-barrier-skip-init, D-015); the count says what skipping
+						// would save.
+						stats.InitStores++
+						if skipInit {
+							stats.SkippedInit++
+							continue
+						}
 					}
 					var offsets []uint64
 					if !pointerOffsets(td, val.Type(), 0, &offsets) {

@@ -1780,6 +1780,7 @@ func main() {
 	opt := flag.String("opt", "z", "optimization level: 0, 1, 2, s, z")
 	gc := flag.String("gc", "", "garbage collector to use (none, leaking, conservative, custom, precise, boehm)")
 	gcBarrier := flag.String("gc-barrier", "", "write barrier mode: none (default), noop, check, full")
+	gcBarrierSkipInit := flag.Bool("gc-barrier-skip-init", false, "experiment: no barrier on initialising stores (see D-015)")
 	printGCBarrierStats := flag.Bool("print-gc-barrier-stats", false, "print what the write barrier pass inserted")
 	panicStrategy := flag.String("panic", "print", "panic strategy (print, trap)")
 	panicUnwind := flag.String("panic-unwind", "", "panic unwind strategy (auto, explicit, none)")
@@ -1937,6 +1938,7 @@ func main() {
 		GC:                      *gc,
 		GCBarrier:               *gcBarrier,
 		PrintGCBarrierStats:     *printGCBarrierStats,
+		GCBarrierSkipInit:       *gcBarrierSkipInit,
 		PanicStrategy:           *panicStrategy,
 		PanicUnwind:             *panicUnwind,
 		Scheduler:               *scheduler,

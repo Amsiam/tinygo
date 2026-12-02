@@ -57,7 +57,7 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 	// memmove calls into integer loads and stores and drops what the compiler recorded about them
 	// (docs/kb/barrier-store-sites.md, R4). With -gc-barrier=none (the default) nothing is added.
 	if mode := config.GCBarrier(); mode != "none" {
-		stats, err := InsertWriteBarriers(mod, mode)
+		stats, err := InsertWriteBarriers(mod, mode, config.Options.GCBarrierSkipInit)
 		if err != nil {
 			return []error{err}
 		}
