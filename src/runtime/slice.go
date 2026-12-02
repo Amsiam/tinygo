@@ -16,7 +16,9 @@ func sliceAppend(srcBuf, elemsBuf unsafe.Pointer, srcLen, srcCap, elemsLen, elem
 		// otherwise, reuse the passed slice.
 		srcBuf, _, srcCap = sliceGrow(srcBuf, srcLen, srcCap, newLen, elemSize, layout)
 
-		// Append the new elements in-place.
+		// Append the new elements in-place. They overwrite whatever the spare capacity held (stale
+		// pointers if the slice was cut short earlier), so this is not an initialising store.
+		barrierBulk(unsafe.Add(srcBuf, srcLen*elemSize), elemsLen*elemSize, layout)
 		memmove(unsafe.Add(srcBuf, srcLen*elemSize), elemsBuf, elemsLen*elemSize)
 	}
 

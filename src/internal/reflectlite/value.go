@@ -868,6 +868,7 @@ func (v Value) Clear() {
 	case Slice:
 		hdr := (*sliceHeader)(v.value)
 		elemSize := v.typecode.underlying().elem().Size()
+		barrierBulkSized(hdr.data, elemSize*hdr.len)
 		memzero(hdr.data, elemSize*hdr.len)
 	default:
 		panic(&ValueError{Method: "Clear", Kind: v.Kind()})
@@ -1347,8 +1348,14 @@ func (v Value) Set(x Value) {
 
 	size := v.typecode.Size()
 	if size <= unsafe.Sizeof(uintptr(0)) && !x.isIndirect() {
+		// A pointer-sized value is stored as an integer here, which the compiler's barrier pass cannot see.
+		switch v.Kind() {
+		case Pointer, Map, Chan, Func, UnsafePointer:
+			barrierBulkSized(v.value, size)
+		}
 		storeValue(v.value, size, uintptr(x.value))
 	} else {
+		barrierBulkSized(v.value, size)
 		memcpy(v.value, x.value, size)
 	}
 }
@@ -1357,6 +1364,7 @@ func (v Value) SetZero() {
 	v.checkAddressable()
 	v.checkRO()
 	size := v.typecode.Size()
+	barrierBulkSized(v.value, size)
 	memzero(v.value, size)
 }
 
@@ -2015,6 +2023,7 @@ func Copy(dst, src Value) int {
 
 	minLen := min(dstlen, srclen)
 	elemSize := dst.typecode.elem().Size()
+	barrierBulkSized(dstbuf, minLen*elemSize)
 	memmove(dstbuf, srcbuf, minLen*elemSize)
 	return int(minLen)
 }
