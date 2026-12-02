@@ -203,7 +203,7 @@ func initHeap() {
 			runtimeFatal("cannot reserve heap")
 		}
 	}
-	immixTrigger = immixMinTrigger
+	immixConfigure() // heap limit and pacing from the environment (gc_immix_env.go)
 	immixRegisterBoot()
 }
 
@@ -213,8 +213,8 @@ func immixGrowTo(blocks uintptr) {
 		return
 	}
 	n := immixRoundUp(blocks, immixCommitBlocks)
-	if n > immixReserveBlocks {
-		n = immixReserveBlocks
+	if n > immixMaxBlocks { // the heap limit, at most the reservation
+		n = immixMaxBlocks
 		if blocks > n {
 			runtimeFatal("out of memory")
 		}
@@ -344,22 +344,27 @@ func immixClearRange(start, end uintptr) {
 // gcLock is released, so a collection starting meanwhile pins it.
 func immixRefillSmall(th *immixThread) {
 	gcLock.Lock()
-	immixMaybeCollect(0)
+	collected := immixMaybeCollect(0)
 	var start, end uintptr
 	dirty := true
-	if immixHoleHead != immixHoleTail {
-		h := *(*uint64)(unsafe.Pointer(immixHoles.base + immixHoleHead*8))
-		immixHoleHead++
-		blk := uintptr(h >> 16)
-		start = immixBlockAddr(blk) + (uintptr(h>>8)&0xff)<<immixLineShift
-		end = start + (uintptr(h)&0xff)<<immixLineShift
-	} else {
-		blk, d := immixTakeBlocks(1)
-		e := immixEntry(blk)
-		e.state, e.aux, e.next = immixBlockImmix, 0, 0
-		start = immixBlockAddr(blk)
-		end = start + immixBlockSize
-		dirty = d
+	for {
+		if immixHoleHead != immixHoleTail {
+			h := *(*uint64)(unsafe.Pointer(immixHoles.base + immixHoleHead*8))
+			immixHoleHead++
+			blk := uintptr(h >> 16)
+			start = immixBlockAddr(blk) + (uintptr(h>>8)&0xff)<<immixLineShift
+			end = start + (uintptr(h)&0xff)<<immixLineShift
+			break
+		}
+		if blk, d, ok := immixTakeBlocks(1); ok {
+			e := immixEntry(blk)
+			e.state, e.aux, e.next = immixBlockImmix, 0, 0
+			start = immixBlockAddr(blk)
+			end = start + immixBlockSize
+			dirty = d
+			break
+		}
+		collected = immixHeapFull(collected) // look for holes and blocks again after the collection
 	}
 	immixAllocSince += end - start
 	th.cursor, th.limit, th.holeStart = start, end, start
@@ -372,8 +377,12 @@ func immixRefillSmall(th *immixThread) {
 // immixRefillOverflow gives the thread a whole free block for medium-sized objects.
 func immixRefillOverflow(th *immixThread) {
 	gcLock.Lock()
-	immixMaybeCollect(0)
-	blk, dirty := immixTakeBlocks(1)
+	collected := immixMaybeCollect(0)
+	blk, dirty, ok := immixTakeBlocks(1)
+	for !ok {
+		collected = immixHeapFull(collected)
+		blk, dirty, ok = immixTakeBlocks(1)
+	}
 	e := immixEntry(blk)
 	e.state, e.aux, e.next = immixBlockImmix, 0, 0
 	start := immixBlockAddr(blk)
@@ -386,9 +395,24 @@ func immixRefillOverflow(th *immixThread) {
 	}
 }
 
+// immixHeapFull is called with gcLock held when there is no free block left under the heap limit.
+// If no collection has run during this allocation yet it runs one, which may free blocks; if one
+// already has, the program needs more memory than the limit allows and stops. It returns true, the new
+// value of the caller's "collected" flag.
+func immixHeapFull(collected bool) bool {
+	if collected {
+		immixReportOOM()
+		runtimeFatal("out of memory")
+	}
+	immixCollect()
+	return true
+}
+
 // immixTakeBlocks returns n contiguous free blocks, first fit from the free runs, else new blocks
-// from the top of the heap. dirty reports whether the memory may be non-zero. Called with gcLock held.
-func immixTakeBlocks(n uintptr) (blk uintptr, dirty bool) {
+// from the top of the heap. dirty reports whether the memory may be non-zero. ok is false when the
+// heap limit leaves no room: the caller then collects (immixHeapFull) and tries again.
+// Called with gcLock held.
+func immixTakeBlocks(n uintptr) (blk uintptr, dirty, ok bool) {
 	var prev uintptr
 	havePrev := false
 	for r := immixFreeRuns; r != 0; {
@@ -407,23 +431,30 @@ func immixTakeBlocks(n uintptr) (blk uintptr, dirty bool) {
 			} else {
 				immixFreeRuns = next
 			}
-			return b, true
+			return b, true, true
 		}
 		prev, havePrev = b, true
 		r = uintptr(e.next)
 	}
+	if immixTop+n > immixMaxBlocks {
+		return 0, false, false
+	}
 	immixGrowTo(immixTop + n)
 	b := immixTop
 	immixTop += n
-	return b, false
+	return b, false, true
 }
 
 // immixAllocLarge allocates an object in a run of whole blocks.
 func immixAllocLarge(th *immixThread, total, lay, size uintptr) unsafe.Pointer {
 	n := immixRoundUp(total, immixBlockSize) >> immixBlockShift
 	gcLock.Lock()
-	immixMaybeCollect(n << immixBlockShift)
-	blk, dirty := immixTakeBlocks(n)
+	collected := immixMaybeCollect(n << immixBlockShift)
+	blk, dirty, ok := immixTakeBlocks(n)
+	for !ok { // under a heap limit the free runs may be too short even after a collection (no moving)
+		collected = immixHeapFull(collected)
+		blk, dirty, ok = immixTakeBlocks(n)
+	}
 	immixAllocSince += n << immixBlockShift
 	head := immixEntry(blk)
 	head.state, head.aux, head.next = immixBlockLosHead, uint32(n), 0
@@ -464,11 +495,14 @@ func setHeapEnd(newHeapEnd uintptr) {}
 
 // ---- collection ---------------------------------------------------------------------------------
 
-// immixMaybeCollect starts a collection when enough has been allocated. Called with gcLock held.
-func immixMaybeCollect(extra uintptr) {
+// immixMaybeCollect starts a collection when enough has been allocated, and reports whether it did.
+// Called with gcLock held.
+func immixMaybeCollect(extra uintptr) bool {
 	if immixAllocSince+extra >= immixTrigger {
 		immixCollect()
+		return true
 	}
+	return false
 }
 
 // GC runs a garbage collection cycle.
@@ -499,10 +533,7 @@ func immixCollect() {
 	gcStatsRecord(start, end, end) // pause = world stopped for mark and sweep
 	gcNumGC++
 	immixAllocSince = 0
-	immixTrigger = uintptr(immixLiveBytes)
-	if immixTrigger < immixMinTrigger {
-		immixTrigger = immixMinTrigger
-	}
+	immixTrigger = immixNextTrigger()
 	immixMallocsAtGC = immixTotalMallocs()
 }
 
