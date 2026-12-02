@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/tinygo-org/tinygo/compiler/llvmutil"
 	"tinygo.org/x/go-llvm"
 )
 
@@ -26,6 +27,8 @@ import (
 const (
 	writeBarrierFunc     = "runtime.gcWriteBarrier"
 	writeBarrierBulkFunc = "runtime.gcWriteBarrierBulk"
+	writeBarrierSlowFunc = "runtime.gcWriteBarrierSlow" // slow path of check and full
+	unlogTableGlobal     = "runtime.gcBarrierUnlog"     // stand-in table of unlogged bits, one bit per 8-byte word
 
 	// PointerBulkMetadata is the metadata kind the compiler attaches to a bulk operation that moves
 	// pointers (compiler.markPointerBulk uses the same name).
@@ -79,10 +82,10 @@ const (
 // returns what it found.
 func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarrierStats, error) {
 	var stats WriteBarrierStats
-	barrier := mod.NamedFunction(writeBarrierFunc)
 	bulk := mod.NamedFunction(writeBarrierBulkFunc)
-	if barrier.IsNil() || bulk.IsNil() {
-		return stats, fmt.Errorf("-gc-barrier=%s needs %s and %s in the runtime (build tag gc.barrier)", mode, writeBarrierFunc, writeBarrierBulkFunc)
+	barrier := mod.NamedFunction(writeBarrierFunc)
+	if bulk.IsNil() || barrier.IsNil() {
+		return stats, fmt.Errorf("-gc-barrier=%s needs %s and %s in the runtime (build tag gc.barrier.%s)", mode, writeBarrierFunc, writeBarrierBulkFunc, mode)
 	}
 	ctx := mod.Context()
 	td := llvm.NewTargetData(mod.DataLayout())
@@ -103,6 +106,7 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarr
 		}
 		builder.SetInsertPointBefore(inst)
 		c := builder.CreateCall(fn.GlobalValueType(), fn, args, "")
+		c.SetInstructionCallConv(fn.FunctionCallConv()) // a call with another convention than the callee's is undefined behaviour
 		if loc := inst.InstructionDebugLoc(); loc.C != nil {
 			c.InstructionSetDebugLoc(loc)
 		}
@@ -114,6 +118,10 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarr
 		builder.SetInsertPointBefore(inst)
 		return builder.CreateInBoundsGEP(i8, dest, []llvm.Value{llvm.ConstInt(ctx.Int64Type(), off, false)}, "")
 	}
+
+	// emitSlot puts the barrier call for the word at slot before inst. In check and full mode
+	// ExpandWriteBarriers turns the call into the inline fast path later.
+	emitSlot := func(inst, slot llvm.Value) { call(barrier, inst, slot) }
 
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 		if fn.IsDeclaration() || fn == barrier || fn == bulk {
@@ -165,7 +173,7 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarr
 						continue // the only pointer words were ones that never point into the heap
 					}
 					for _, off := range offsets {
-						call(barrier, inst, slotAddr(dest, inst, off))
+						emitSlot(inst, slotAddr(dest, inst, off))
 					}
 					if atomic {
 						stats.Atomics++
@@ -178,7 +186,7 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarr
 					// (go-llvm has no accessor for the operation, so it is read from the printed instruction.)
 					if inst.Operand(1).Type().TypeKind() == llvm.PointerTypeKind && strings.Contains(inst.String(), "atomicrmw xchg") {
 						if k := classifyDest(inst.Operand(0), inst); k == destHeap {
-							call(barrier, inst, inst.Operand(0))
+							emitSlot(inst, inst.Operand(0))
 							stats.Atomics++
 						}
 					}
@@ -186,7 +194,7 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarr
 					// Operands: pointer, expected, new.
 					if inst.Operand(2).Type().TypeKind() == llvm.PointerTypeKind {
 						if k := classifyDest(inst.Operand(0), inst); k == destHeap {
-							call(barrier, inst, inst.Operand(0))
+							emitSlot(inst, inst.Operand(0))
 							stats.Atomics++
 						}
 					}
@@ -349,4 +357,118 @@ func pointerOffsets(td llvm.TargetData, t llvm.Type, base uint64, out *[]uint64)
 		}
 	}
 	return true
+}
+
+// ExpandWriteBarriers is the second half of check and full mode. It runs after TinyGo's heap-to-stack
+// passes and replaces every call of runtime.gcWriteBarrier by the inline fast path: test the bit that stands
+// for the 8-byte word at the slot in the table runtime.gcBarrierUnlog and call runtime.gcWriteBarrierSlow if
+// it is set. Doing this late has two reasons. The test takes the address of the slot as an integer, which
+// counts as a capture and would stop TinyGo from moving allocations to the stack (measured: 20 to 40% more
+// heap allocations); and a call whose slot turned out to be in a stack object can simply be dropped.
+func ExpandWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error) {
+	var stats WriteBarrierStats
+	barrier := mod.NamedFunction(writeBarrierFunc)
+	slow := mod.NamedFunction(writeBarrierSlowFunc)
+	table := mod.NamedGlobal(unlogTableGlobal)
+	if barrier.IsNil() || slow.IsNil() || table.IsNil() {
+		return stats, fmt.Errorf("-gc-barrier=%s needs %s, %s and %s in the runtime (build tag gc.barrier.%s)", mode, writeBarrierFunc, writeBarrierSlowFunc, unlogTableGlobal, mode)
+	}
+	ctx := mod.Context()
+	td := llvm.NewTargetData(mod.DataLayout())
+	defer td.Dispose()
+	builder := ctx.NewBuilder()
+	defer builder.Dispose()
+	i8 := ctx.Int8Type()
+	ptrType := llvm.PointerType(i8, 0)
+	uintptrType := ctx.IntType(int(td.TypeSizeInBits(ptrType)))
+	tableType := table.GlobalValueType()
+	mask := uint64(tableType.ArrayLength() - 1)
+
+	for _, c := range getUses(barrier) {
+		if c.IsACallInst().IsNil() || c.CalledValue() != barrier {
+			continue
+		}
+		if c.OperandsCount() < 3 || c.Operand(0).Type().TypeKind() != llvm.PointerTypeKind {
+			// The marker lost its argument (dead argument elimination): there is no slot to test.
+			return stats, fmt.Errorf("-gc-barrier=%s: a call of %s has no slot argument any more", mode, writeBarrierFunc)
+		}
+		slot := c.Operand(0)
+		switch classifyDest(slot, c) {
+		case destStack:
+			stats.SkippedStack++
+			c.EraseFromParentAsInstruction()
+			continue
+		case destGlobal:
+			stats.SkippedGlobl++
+			c.EraseFromParentAsInstruction()
+			continue
+		}
+		builder.SetInsertPointBefore(c)
+		word := builder.CreateLShr(builder.CreatePtrToInt(slot, uintptrType, ""), llvm.ConstInt(uintptrType, 3, false), "wb.word")
+		byteIndex := builder.CreateAnd(builder.CreateLShr(word, llvm.ConstInt(uintptrType, 3, false), ""), llvm.ConstInt(uintptrType, mask, false), "wb.byte")
+		addr := builder.CreateInBoundsGEP(tableType, table, []llvm.Value{llvm.ConstInt(uintptrType, 0, false), byteIndex}, "")
+		bits := builder.CreateLoad(i8, addr, "wb.bits")
+		bit := builder.CreateTrunc(builder.CreateAnd(word, llvm.ConstInt(uintptrType, 7, false), ""), i8, "")
+		set := builder.CreateAnd(bits, builder.CreateShl(llvm.ConstInt(i8, 1, false), bit, ""), "")
+		unlogged := builder.CreateICmp(llvm.IntNE, set, llvm.ConstInt(i8, 0, false), "wb.unlogged")
+		oldBlock := c.InstructionParent()
+		slowBlock := ctx.AddBasicBlock(oldBlock.Parent(), "wb.slow")
+		cont := llvmutil.SplitBasicBlock(builder, unlogged, slowBlock, "wb.cont")
+		builder.SetInsertPointAtEnd(oldBlock)
+		builder.CreateCondBr(unlogged, slowBlock, cont)
+		builder.SetInsertPointAtEnd(slowBlock)
+		// SplitBasicBlock replaces PHI nodes (a slot that is a loop variable) with new ones and deletes the old,
+		// so the slot must be read again from the call that was updated with them.
+		slot = c.Operand(0)
+		sc := builder.CreateCall(slow.GlobalValueType(), slow, []llvm.Value{slot, llvm.Undef(ptrType)}, "")
+		// LLVM has given internal functions the fast calling convention by now; a call that does not match is
+		// undefined behaviour, which instcombine turns into unreachable, taking the whole slow path with it.
+		sc.SetInstructionCallConv(slow.FunctionCallConv())
+		if loc := c.InstructionDebugLoc(); loc.C != nil {
+			sc.InstructionSetDebugLoc(loc)
+		}
+		builder.CreateBr(cont)
+		c.EraseFromParentAsInstruction()
+		stats.Stores++ // here: inline fast paths emitted
+	}
+	return stats, nil
+}
+
+// CountWriteBarrierSites counts the barrier sites left in the module once dead code is gone: the calls of
+// the runtime's barrier entry points, which in check and full mode are the slow-path calls of the inline
+// fast paths. The number InsertWriteBarriers reports counts sites before unused functions are removed.
+func CountWriteBarrierSites(mod llvm.Module, mode string) int {
+	names := []string{writeBarrierFunc, writeBarrierBulkFunc}
+	if mode == "check" || mode == "full" {
+		names = []string{writeBarrierSlowFunc, writeBarrierBulkFunc}
+	}
+	n := 0
+	for _, name := range names {
+		fn := mod.NamedFunction(name)
+		if fn.IsNil() {
+			continue
+		}
+		for _, u := range getUses(fn) {
+			if !u.IsACallInst().IsNil() && u.CalledValue() == fn {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// keepWriteBarrierEntryPoints sets the linkage of the entry points that only ExpandWriteBarriers refers to
+// (external keeps them through the dead-code passes, internal lets later passes remove what is unused).
+func keepWriteBarrierEntryPoints(mod llvm.Module, mode string, linkage llvm.Linkage) {
+	if mode != "check" && mode != "full" {
+		return
+	}
+	for _, name := range []string{writeBarrierFunc, writeBarrierSlowFunc, writeBarrierBulkFunc} {
+		if fn := mod.NamedFunction(name); !fn.IsNil() && !fn.IsDeclaration() {
+			fn.SetLinkage(linkage)
+		}
+	}
+	if table := mod.NamedGlobal(unlogTableGlobal); !table.IsNil() {
+		table.SetLinkage(linkage)
+	}
 }

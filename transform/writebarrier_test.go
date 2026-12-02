@@ -26,6 +26,19 @@ func TestInsertWriteBarriersInit(t *testing.T) {
 	})
 }
 
+// TestInsertWriteBarriersCheck is the same input in check mode: the fast path inline.
+func TestInsertWriteBarriersCheck(t *testing.T) {
+	t.Parallel()
+	testTransform(t, "testdata/writebarrier-check", func(mod llvm.Module) {
+		if _, err := transform.InsertWriteBarriers(mod, "check", false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := transform.ExpandWriteBarriers(mod, "check"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 // TestWriteBarrierStats checks the counts the pass reports, independently of how the IR is printed.
 func TestWriteBarrierStats(t *testing.T) {
 	t.Parallel()

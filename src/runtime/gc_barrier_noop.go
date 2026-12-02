@@ -1,4 +1,4 @@
-//go:build gc.barrier
+//go:build gc.barrier.noop
 
 package runtime
 
@@ -7,7 +7,7 @@ import (
 	"unsafe"
 )
 
-// Write barrier entry points, called by the compiler's write barrier pass
+// Write barrier entry points of -gc-barrier=noop, called by the compiler's write barrier pass
 // (transform/writebarrier.go) when it is enabled with -gc-barrier=noop|check|full. The pass calls
 // gcWriteBarrier before a store of a pointer into memory that may be heap memory, with the address of
 // the slot about to be overwritten, and gcWriteBarrierBulk before a memcpy, memmove or memset that

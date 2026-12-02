@@ -45,6 +45,10 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 		return errs
 	}
 
+	// The slow path and table of check and full mode are only referenced by code that
+	// ExpandWriteBarriers adds late; keep them from being removed as dead until then.
+	keepWriteBarrierEntryPoints(mod, config.GCBarrier(), llvm.ExternalLinkage)
+
 	// run a check of all of our code
 	if config.VerifyIR() {
 		errs := ircheck.Module(mod)
@@ -151,6 +155,19 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 		AddUnwindAssumptions(mod)
 	}
 
+	// Second half of the write barrier for check and full: the inline fast path, now that heap-to-stack
+	// has decided which slots are in stack objects (see ExpandWriteBarriers).
+	if mode := config.GCBarrier(); mode == "check" || mode == "full" {
+		stats, err := ExpandWriteBarriers(mod, mode)
+		keepWriteBarrierEntryPoints(mod, mode, llvm.InternalLinkage)
+		if err != nil {
+			return []error{err}
+		}
+		if config.Options.PrintGCBarrierStats {
+			fmt.Fprintf(os.Stderr, "barrier fast paths %d; dropped late: stack %d, global %d\n", stats.Stores, stats.SkippedStack, stats.SkippedGlobl)
+		}
+	}
+
 	if config.VerifyIR() {
 		if errs := ircheck.Module(mod); errs != nil {
 			return errs
@@ -211,6 +228,10 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 			}
 			return errs
 		}
+	}
+
+	if mode := config.GCBarrier(); mode != "none" && config.Options.PrintGCBarrierStats {
+		fmt.Fprintf(os.Stderr, "barrier sites in the final module: %d\n", CountWriteBarrierSites(mod, mode))
 	}
 
 	hasGCPass := MakeGCStackSlots(mod)
