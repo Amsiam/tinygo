@@ -11,6 +11,7 @@ import (
 var (
 	validBuildModeOptions     = []string{"default", "c-shared", "wasi-legacy"}
 	validGCOptions            = []string{"none", "leaking", "conservative", "custom", "precise", "boehm", "immix"}
+	validGCBarrierOptions     = []string{"none", "noop", "check", "full"}
 	validSchedulerOptions     = []string{"none", "tasks", "asyncify", "threads", "cores"}
 	validSerialOptions        = []string{"none", "uart", "usb", "rtt"}
 	validPrintSizeOptions     = []string{"none", "short", "full", "html"}
@@ -34,6 +35,8 @@ type Options struct {
 	TrimPath                bool   // -trimpath flag
 	Opt                     string
 	GC                      string
+	GCBarrier               string // write barrier mode: none (default), noop, check, full
+	PrintGCBarrierStats     bool   // print what the write barrier pass inserted to stderr
 	PanicStrategy           string
 	PanicUnwind             string
 	Scheduler               string
@@ -87,6 +90,12 @@ func (o *Options) Verify() error {
 				o.GC,
 				strings.Join(validGCOptions, ", "))
 		}
+	}
+
+	if o.GCBarrier != "" && !slices.Contains(validGCBarrierOptions, o.GCBarrier) {
+		return fmt.Errorf(`invalid gc-barrier option '%s': valid values are %s`,
+			o.GCBarrier,
+			strings.Join(validGCBarrierOptions, ", "))
 	}
 
 	if o.Scheduler != "" {

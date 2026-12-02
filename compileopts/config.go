@@ -145,6 +145,9 @@ func (c *Config) BuildTags() []string {
 		"gc." + c.GC(), "scheduler." + c.Scheduler(), // used inside the runtime package
 		"tinygo.unwind." + c.PanicUnwind(),
 		"serial." + c.Serial()}...) // used inside the machine package
+	if c.GCBarrier() != "none" {
+		tags = append(tags, "gc.barrier", "gc.barrier."+c.GCBarrier()) // used inside the runtime package
+	}
 	switch c.Scheduler() {
 	case "threads", "cores":
 	default:
@@ -155,6 +158,16 @@ func (c *Config) BuildTags() []string {
 	}
 	tags = append(tags, c.Options.Tags...)
 	return tags
+}
+
+// GCBarrier returns the write barrier mode: "none" (the default: no barrier code is
+// generated and the output is identical to a build without the option), "noop" (a call
+// to an empty function before every pointer store), "check" or "full".
+func (c *Config) GCBarrier() string {
+	if c.Options.GCBarrier != "" {
+		return c.Options.GCBarrier
+	}
+	return "none"
 }
 
 // GC returns the garbage collection strategy in use on this platform. Valid

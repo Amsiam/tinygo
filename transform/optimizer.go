@@ -53,6 +53,19 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 		}
 	}
 
+	// The write barrier pass has to come first: LLVM's instcombine, run below, turns small memcpy and
+	// memmove calls into integer loads and stores and drops what the compiler recorded about them
+	// (docs/kb/barrier-store-sites.md, R4). With -gc-barrier=none (the default) nothing is added.
+	if mode := config.GCBarrier(); mode != "none" {
+		stats, err := InsertWriteBarriers(mod, mode)
+		if err != nil {
+			return []error{err}
+		}
+		if config.Options.PrintGCBarrierStats {
+			fmt.Fprintln(os.Stderr, stats)
+		}
+	}
+
 	if speedLevel > 0 {
 		// Run some preparatory passes for the Go optimizer.
 		po := llvm.NewPassBuilderOptions()

@@ -58,8 +58,9 @@ type Config struct {
 	DefaultStackSize   uint64
 	MaxStackAlloc      uint64
 	NeedsStackObjects  bool
-	Debug              bool // Whether to emit debug information in the LLVM module.
-	Nobounds           bool // Whether to skip bounds checks
+	GCBarrier          string // write barrier mode (none, noop, check, full); not none tags bulk operations that move pointers
+	Debug              bool   // Whether to emit debug information in the LLVM module.
+	Nobounds           bool   // Whether to skip bounds checks
 	PanicStrategy      string
 	PanicUnwind        string
 }
@@ -1841,7 +1842,19 @@ func (b *builder) createIndirectStorage(typ llvm.Type, name string) llvm.Value {
 
 func (b *builder) copyIndirectAggregate(dst, src llvm.Value, typ llvm.Type) {
 	size := llvm.ConstInt(b.uintptrType, b.targetData.TypeAllocSize(typ), false)
-	b.createMemCopy("memcpy", dst, src, size)
+	b.markPointerBulk(b.createMemCopy("memcpy", dst, src, size), typ)
+}
+
+// markPointerBulk tags a memcpy, memmove or memset call whose elements contain pointers, when the
+// write barrier is enabled. The call itself carries no type, and LLVM's first optimisation pass turns small
+// ones into integer loads and stores that drop any such tag (docs/kb/barrier-store-sites.md, R4), so the
+// write barrier pass (transform/writebarrier.go) runs before that and reads this tag. The name of the
+// metadata kind is shared with that pass.
+func (b *builder) markPointerBulk(call llvm.Value, elemType llvm.Type) {
+	if b.GCBarrier == "" || b.GCBarrier == "none" || !typeHasPointers(elemType) {
+		return
+	}
+	call.SetMetadata(b.ctx.MDKindID("tinygo.ptrbulk"), b.ctx.MDNode([]llvm.Metadata{b.ctx.MDString("ptrs")}))
 }
 
 func (b *builder) storeValue(dst llvm.Value, value ssa.Value) {
@@ -1881,12 +1894,13 @@ func (b *builder) getValueField(value ssa.Value, index int, resultType types.Typ
 
 func (b *builder) zeroIndirectStorage(ptr llvm.Value, typ llvm.Type) {
 	memset := b.getMemsetFunc()
-	b.createCall(memset.GlobalValueType(), memset, []llvm.Value{
+	call := b.createCall(memset.GlobalValueType(), memset, []llvm.Value{
 		ptr,
 		llvm.ConstInt(b.ctx.Int8Type(), 0, false),
 		llvm.ConstInt(b.uintptrType, b.targetData.TypeAllocSize(typ), false),
 		llvm.ConstInt(b.ctx.Int1Type(), 0, false),
 	}, "")
+	b.markPointerBulk(call, typ)
 }
 
 type valueStorage struct {
@@ -2059,6 +2073,7 @@ func (b *builder) createBuiltin(argTypes []types.Type, argValues []llvm.Value, c
 				llvm.ConstInt(b.ctx.Int1Type(), 0, false), // isVolatile
 			}, "")
 			call.AddCallSiteAttribute(1, b.ctx.CreateEnumAttribute(llvm.AttributeKindID("align"), uint64(elementAlign)))
+			b.markPointerBulk(call, elementType)
 
 			return llvm.Value{}, nil
 		case *types.Map:
@@ -2092,6 +2107,7 @@ func (b *builder) createBuiltin(argTypes []types.Type, argValues []llvm.Value, c
 		srcBuf := b.CreateExtractValue(src, 0, "copy.srcPtr")
 		// Create a memcpy.
 		call := b.createMemCopy("memmove", dstBuf, srcBuf, size)
+		b.markPointerBulk(call, elemType)
 		align := b.targetData.ABITypeAlignment(elemType)
 		if align > 1 {
 			// Apply the type's alignment to the arguments.
