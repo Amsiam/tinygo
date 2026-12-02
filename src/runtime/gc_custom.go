@@ -1,5 +1,5 @@
-//go:build gc.custom
-// +build gc.custom
+//go:build gc.custom && !gc.immix
+// +build gc.custom,!gc.immix
 
 package runtime
 
