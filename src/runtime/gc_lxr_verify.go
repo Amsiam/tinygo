@@ -1,0 +1,69 @@
+//go:build gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none) && !lxr_trace && gcimmix_verify
+
+package runtime
+
+import (
+	"internal/gclayout"
+	"unsafe"
+)
+
+// After a pause, trace the heap from the roots as a tracing collector would and check the books:
+//
+//   - every object that can be reached has a count that is not zero (a zero one was, or will be, freed
+//     while in use);
+//   - in every reachable object with a precise layout, a pointer slot is marked counted exactly when it
+//     refers to a counted object, and a counted slot never refers to freed memory.
+//
+// Words of stacks and other conservative ranges may refer to dead objects: those are stale.
+
+var lxrToCheck lxrList
+
+func lxrVerifyWord(slot, value uintptr) {
+	obj, kind := immixResolve(value)
+	live := obj != 0 && lxrRCGet(obj) != 0
+	if slot != 0 && lxrSlotChecked {
+		if counted := lxrBitGet(&lxrCounted, slot); counted != live {
+			if live {
+				lxrBroken("verify: a slot refers to a counted object and is not marked counted", slot, value)
+			}
+			lxrBroken("verify: a counted slot refers to freed memory", slot, value)
+		}
+		if obj != 0 && !live {
+			return // an integer that looks like a pointer, or a typecode: nothing counted, nothing to follow
+		}
+	}
+	if !live {
+		return
+	}
+	g := (obj - immixBase) >> immixGranuleShift
+	w := (*uint64)(unsafe.Pointer(immixMarks.base + (g>>6)<<3))
+	if m := uint64(1) << (g & 63); *w&m == 0 {
+		*w |= m
+		lxrToCheck.push(obj | kind)
+	}
+}
+
+var lxrSlotChecked bool // the words being visited are slots of a precise layout
+
+func lxrVerify() {
+	memzero(unsafe.Pointer(immixMarks.base), immixTop<<(immixBlockShift-immixGranuleShift-3))
+	lxrPhase = lxrPhaseVerify
+	lxrSlotChecked = false // stacks and globals: not counted slot by slot
+	gcMarkReachable()
+	for {
+		e, ok := lxrToCheck.pop()
+		if !ok {
+			break
+		}
+		obj, kind := e&^(immixGranule-1), e&(immixGranule-1)
+		lay, payload, n := lxrPayload(obj, kind)
+		if lay == uintptr(gclayout.Conservative) {
+			lxrSlotChecked = false
+			markRoots(payload, payload+n)
+		} else if lay != 0 && !gcLayout(lay).pointerFree() {
+			lxrSlotChecked = true
+			gcLayout(lay).scan(payload, n)
+		}
+	}
+	lxrPhase = lxrPhaseOff
+}

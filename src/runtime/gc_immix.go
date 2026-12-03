@@ -385,6 +385,7 @@ func immixRefillSmall(th *immixThread) {
 	if dirty {
 		immixClearRange(start, end)
 	}
+	lxrHandOut(start, end)
 }
 
 // immixTakeHoleFit removes from the hole queue the first hole of at least n lines and returns its
@@ -422,6 +423,7 @@ func immixRefillOverflow(th *immixThread, total uintptr) {
 			th.ovfCursor, th.ovfLimit, th.ovfStart = start, end, start
 			gcLock.Unlock()
 			immixClearRange(start, end)
+			lxrHandOut(start, end)
 			return
 		}
 		collected = immixHeapFull(collected)
@@ -437,6 +439,7 @@ func immixRefillOverflow(th *immixThread, total uintptr) {
 	if dirty {
 		immixClearRange(start, end)
 	}
+	lxrHandOut(start, end)
 }
 
 // immixHeapFull is called with gcLock held when there is no free block left under the heap limit.
@@ -515,6 +518,7 @@ func immixAllocLarge(th *immixThread, total, lay, size uintptr) unsafe.Pointer {
 		lxrClearLines(addr, addr+n<<immixBlockShift)
 		memzero(unsafe.Pointer(addr+16), size)
 	}
+	lxrHandOut(addr, addr+n<<immixBlockShift)
 	*(*uintptr)(unsafe.Pointer(addr + 8)) = size
 	*(*uintptr)(unsafe.Pointer(addr)) = lay // written last: from here on the collector scans the object
 	th.bytes += uint64(total)
@@ -559,6 +563,10 @@ func GC() {
 
 // immixCollect runs a stop-the-world, non-moving collection. Called with gcLock held.
 func immixCollect() {
+	if lxrRCMode {
+		lxrPause() // reference counting instead of tracing (gc_lxr_rc.go)
+		return
+	}
 	start := gcStatsNow()
 
 	// Forget last cycle's marks. Allocation does not look at them: holes come from the queue.
@@ -665,6 +673,10 @@ func immixResolve(addr uintptr) (obj, kind uintptr) {
 
 // immixMarkAddr marks the object containing addr, if there is one.
 func immixMarkAddr(addr uintptr) {
+	if lxrRCMode && lxrPhase != lxrPhaseOff {
+		lxrVisit(0, addr) // a word of a conservatively scanned range
+		return
+	}
 	if obj, kind := immixResolve(addr); obj != 0 {
 		immixMark(obj, kind)
 	}
@@ -731,6 +743,10 @@ func immixDrain() {
 
 // markRoot is called for every word the root scanners and the object scanner find.
 func markRoot(addr, root uintptr) {
+	if lxrRCMode && lxrPhase != lxrPhaseOff {
+		lxrVisit(addr, root)
+		return
+	}
 	if immixVerifying {
 		immixVerifyWord(addr, root)
 		return

@@ -61,6 +61,7 @@ func exit(goexit bool, next *Task) {
 	}
 
 	// TODO: explicitly free the stack after switching back to the scheduler.
+	finishStack(t)
 	Pause()
 	runtimeFatal("unreachable")
 }

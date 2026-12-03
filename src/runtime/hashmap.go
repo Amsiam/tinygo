@@ -460,6 +460,9 @@ func hashmapGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr, hash u
 		// Getting a value out of a nil map is valid. From the spec:
 		// > if the map is nil or does not contain such an entry, a[x] is the
 		// > zero value for the element type of M
+		if gcBarrierEnabled {
+			barrierBulkSized(value, uintptr(valueSize))
+		}
 		memzero(value, uintptr(valueSize))
 		return false
 	}
@@ -476,6 +479,9 @@ func hashmapGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr, hash u
 				if m.keyEqual(key, hashmapSlotKeyData(m, slotKey), m.keySize) {
 					// Found the key, copy it.
 					slotValue := hashmapSlotValue(m, bucket, i)
+					if gcBarrierEnabled {
+						barrierBulkSized(value, m.valueSize)
+					}
 					memcpy(value, hashmapSlotValueData(m, slotValue), m.valueSize)
 					return true
 				}
@@ -485,6 +491,9 @@ func hashmapGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr, hash u
 	}
 
 	// Did not find the key.
+	if gcBarrierEnabled {
+		barrierBulkSized(value, m.valueSize)
+	}
 	memzero(value, m.valueSize)
 	return false
 }
@@ -586,12 +595,18 @@ func hashmapNext(m *hashmap, it *hashmapIterator, key, value unsafe.Pointer) boo
 
 		// Found a key.
 		slotKey := hashmapSlotKey(m, it.bucket, it.bucketIndex)
+		if gcBarrierEnabled {
+			barrierBulkSized(key, m.keySize)
+		}
 		memcpy(key, hashmapSlotKeyData(m, slotKey), m.keySize)
 
 		if it.buckets == m.buckets {
 			// Our view of the buckets is the same as the parent map.
 			// Just copy the value we have
 			slotValue := hashmapSlotValue(m, it.bucket, it.bucketIndex)
+			if gcBarrierEnabled {
+				barrierBulkSized(value, m.valueSize)
+			}
 			memcpy(value, hashmapSlotValueData(m, slotValue), m.valueSize)
 			it.bucketIndex++
 		} else {
@@ -624,6 +639,9 @@ func hashmapBinarySet(m *hashmap, key, value unsafe.Pointer) {
 
 func hashmapBinaryGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr) bool {
 	if m == nil {
+		if gcBarrierEnabled {
+			barrierBulkSized(value, uintptr(valueSize))
+		}
 		memzero(value, uintptr(valueSize))
 		return false
 	}
@@ -655,6 +673,9 @@ func hashmapGenericSet(m *hashmap, key, value unsafe.Pointer) {
 
 func hashmapGenericGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr) bool {
 	if m == nil {
+		if gcBarrierEnabled {
+			barrierBulkSized(value, uintptr(valueSize))
+		}
 		memzero(value, uintptr(valueSize))
 		return false
 	}
@@ -773,6 +794,9 @@ func hashmapStringSet(m *hashmap, key string, value unsafe.Pointer) {
 
 func hashmapStringGet(m *hashmap, key string, value unsafe.Pointer, valueSize uintptr) bool {
 	if m == nil {
+		if gcBarrierEnabled {
+			barrierBulkSized(value, uintptr(valueSize))
+		}
 		memzero(value, uintptr(valueSize))
 		return false
 	}

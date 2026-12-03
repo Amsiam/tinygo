@@ -210,6 +210,9 @@ func (ch *channel) bufferPop(value unsafe.Pointer) {
 		ch.bufTail = 0
 	}
 
+	if gcBarrierEnabled {
+		barrierBulkSized(value, ch.elementSize)
+	}
 	memcpy(value, elemAddr, ch.elementSize)
 
 	// Zero the value to allow the GC to collect it.
@@ -238,6 +241,10 @@ func (ch *channel) trySend(value unsafe.Pointer) (sent bool, wake *task.Task) {
 	// the value directly into the receiver.
 	if ch.bufLen == 0 {
 		if receiver := ch.receivers.pop(chanOperationOk); receiver != nil {
+			// The receiver is blocked, so its buffer may be old memory: it needs the barrier.
+			if gcBarrierEnabled {
+				barrierBulkSized(receiver.task.Ptr, ch.elementSize)
+			}
 			memcpy(receiver.task.Ptr, value, ch.elementSize)
 			return true, receiver.task
 		}
@@ -322,6 +329,9 @@ func (ch *channel) tryRecv(value unsafe.Pointer) (received, ok bool, wake *task.
 
 	if ch.closed {
 		// Channel is closed, so proceed immediately.
+		if gcBarrierEnabled {
+			barrierBulkSized(value, ch.elementSize)
+		}
 		memzero(value, ch.elementSize)
 		return true, false, nil
 	}
@@ -329,6 +339,9 @@ func (ch *channel) tryRecv(value unsafe.Pointer) (received, ok bool, wake *task.
 	// If there is a sender, we can proceed with the channel operation
 	// immediately.
 	if sender := ch.senders.pop(chanOperationOk); sender != nil {
+		if gcBarrierEnabled {
+			barrierBulkSized(value, ch.elementSize)
+		}
 		memcpy(value, sender.value, ch.elementSize)
 		return true, true, sender.task
 	}
@@ -456,6 +469,9 @@ func chanClose(ch *channel) {
 		}
 
 		// Zero the value that the receiver is getting.
+		if gcBarrierEnabled {
+			barrierBulkSized(receiver.task.Ptr, ch.elementSize)
+		}
 		memzero(receiver.task.Ptr, ch.elementSize)
 
 		receiver.next = nil

@@ -249,3 +249,6 @@ func OnSystemStack() bool {
 	// If there is not an active goroutine, then this must be running on the system stack.
 	return Current() == nil
 }
+
+// finishStack has nothing to do: asyncify releases the stacks of exited tasks itself.
+func finishStack(t *Task) {}

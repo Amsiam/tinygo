@@ -97,17 +97,17 @@ func lxrLockLogs() {
 	}
 }
 
-// lxrFlushLogs empties every thread's log at a collection, with the world stopped. It ends the epoch: each
-// logged slot is armed again. The reference counting pause (T-042) will apply the entries here; the
-// tracing collector has no use for them.
+// lxrFlushLogs empties every thread's log at a collection, with the world stopped. It ends the epoch:
+// lxrApplyEntry arms each logged slot again, and under reference counting applies its increment and
+// notes its decrement.
 func lxrFlushLogs() {
 	for th := immixRegistry; th != nil; th = th.next {
 		for p := th.log.full; p != 0; {
 			c := (*lxrChunk)(unsafe.Pointer(p))
 			for i := uintptr(0); i < c.n; i++ {
 				e := c.entries[i]
-				lxrBitSet(&lxrUnlog, e.slot&^1)
 				lxrCaptureEntry(e)
+				lxrApplyEntry(e)
 			}
 			lxrEntriesFlushed += uint64(c.n)
 			next := c.next
