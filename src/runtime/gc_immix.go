@@ -182,6 +182,12 @@ func immixTryReserve(heap uintptr) bool {
 			return false
 		}
 	}
+	if !lxrReserveMeta(heap) {
+		for i := range sizes {
+			munmap(unsafe.Pointer(bases[i]), sizes[i])
+		}
+		return false
+	}
 	immixBase = immixRoundUp(bases[0], immixBlockSize)
 	immixReserveBlocks = heap >> immixBlockShift
 	immixTable = immixRegion{base: bases[1], reserved: sizes[1]}
@@ -227,6 +233,7 @@ func immixGrowTo(blocks uintptr) {
 	immixStarts.ensure(n << (immixBlockShift - immixGranuleShift - 2))
 	immixMarks.ensure(n << (immixBlockShift - immixGranuleShift - 3))
 	immixLines.ensure(n * immixLinesPerBlock)
+	lxrCommitMeta(n)
 	immixCommitted = n
 }
 

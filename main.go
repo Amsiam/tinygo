@@ -1778,7 +1778,7 @@ func main() {
 	command := os.Args[1]
 
 	opt := flag.String("opt", "z", "optimization level: 0, 1, 2, s, z")
-	gc := flag.String("gc", "", "garbage collector to use (none, leaking, conservative, custom, precise, boehm)")
+	gc := flag.String("gc", "", "garbage collector to use (none, leaking, conservative, custom, precise, boehm, immix, lxr)")
 	gcBarrier := flag.String("gc-barrier", "", "write barrier mode: none (default), noop, check, full")
 	gcBarrierSkipInit := flag.Bool("gc-barrier-skip-init", false, "experiment: no barrier on initialising stores (see D-015)")
 	printGCBarrierStats := flag.Bool("print-gc-barrier-stats", false, "print what the write barrier pass inserted")

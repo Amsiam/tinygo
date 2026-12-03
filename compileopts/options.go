@@ -10,7 +10,7 @@ import (
 
 var (
 	validBuildModeOptions     = []string{"default", "c-shared", "wasi-legacy"}
-	validGCOptions            = []string{"none", "leaking", "conservative", "custom", "precise", "boehm", "immix"}
+	validGCOptions            = []string{"none", "leaking", "conservative", "custom", "precise", "boehm", "immix", "lxr"}
 	validGCBarrierOptions     = []string{"none", "noop", "check", "full"}
 	validSchedulerOptions     = []string{"none", "tasks", "asyncify", "threads", "cores"}
 	validSerialOptions        = []string{"none", "uart", "usb", "rtt"}

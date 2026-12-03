@@ -145,6 +145,9 @@ func (c *Config) BuildTags() []string {
 		"gc." + c.GC(), "scheduler." + c.Scheduler(), // used inside the runtime package
 		"tinygo.unwind." + c.PanicUnwind(),
 		"serial." + c.Serial()}...) // used inside the machine package
+	if c.GC() == "lxr" {
+		tags = append(tags, "gc.immix") // lxr is built on the Immix heap (gc.immix files plus gc.lxr ones)
+	}
 	if c.GCBarrier() != "none" {
 		tags = append(tags, "gc.barrier", "gc.barrier."+c.GCBarrier()) // used inside the runtime package
 	}
