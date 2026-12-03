@@ -2,4 +2,4 @@
 
 package runtime
 
-func lxrReportPause(start, roots, logs, promote, decs, trace, end int64, entries uint64) {}
+func lxrReportPause(start, drained, roots, logs, promote, decs, trace, end int64, entries uint64) {}

@@ -296,24 +296,6 @@ func lxrPromoteAll() {
 	}
 }
 
-// lxrKillAll takes back the counts held by the slots of dead objects and frees them. Their lines are
-// freed by the sweep.
-func lxrKillAll() {
-	for {
-		e, ok := lxrKilled.pop()
-		if !ok {
-			return
-		}
-		obj, kind := e&^(immixGranule-1), e&(immixGranule-1)
-		lay, payload, n := lxrPayload(obj, kind)
-		if lay != uintptr(gclayout.Conservative) && !gcLayout(lay).pointerFree() {
-			lxrScanSlots(lay, payload, n, lxrReleaseSlot)
-		}
-		lxrNKilled++
-		lxrFree(obj, kind)
-	}
-}
-
 // lxrFree removes a dead object from the books: nothing can resolve to it any more, and the sweep sees
 // its space as unused.
 func lxrFree(obj, kind uintptr) {
@@ -360,8 +342,14 @@ func lxrSweep() {
 // lxrPause is a collection. Called with gcLock held.
 func lxrPause() {
 	start := gcStatsNow()
-	lxrNPromoted, lxrNKilled = 0, 0
 	entries := lxrEntriesFlushed
+
+	// Finish first (design L3 s1): what the slices left is done before any word is resolved, so that no
+	// conservative root can name an object that is dead but not yet freed.
+	lxrDrain(0)
+	// (No verification here: the program's stores since the last pause are not counted yet. The check at
+	// the end of the pause holds with decrements pending: they only make counts too high.)
+	tDrain := gcStatsNow()
 
 	memzero(unsafe.Pointer(immixMarks.base), immixTop<<(immixBlockShift-immixGranuleShift-3)) // lxrFirstRoot
 	lxrPhase = lxrPhaseRoot
@@ -373,6 +361,9 @@ func lxrPause() {
 			break
 		}
 		obj, kind := e&^(immixGranule-1), e&(immixGranule-1)
+		if lxrRCGet(obj) == 0 {
+			continue // freed by a slice
+		}
 		if lay, _, _ := lxrPayload(obj, kind); lay != uintptr(gclayout.Conservative) {
 			continue // the stack of a goroutine that has exited
 		}
@@ -386,26 +377,32 @@ func lxrPause() {
 	lxrPromoteAll()
 	tPromote := gcStatsNow()
 
+	// The decrements of this pause: last pause's roots and the counted old values. A paced pause leaves
+	// them to the slices (lazy decrements, design L3 s2); a pause for a full heap, for runtime.GC or before
+	// a backup trace applies them now.
 	for {
 		e, ok := lxrRootsOld.pop()
 		if !ok {
 			break
 		}
-		lxrDec(e&^(immixGranule-1), e&(immixGranule-1))
+		lxrPending.push(e)
 	}
 	for {
 		e, ok := lxrDecs.pop()
 		if !ok {
 			break
 		}
-		lxrDec(e&^(immixGranule-1), e&(immixGranule-1))
+		lxrPending.push(e)
 	}
-	lxrKillAll()
 	lxrPhase = lxrPhaseOff
 	lxrRootsOld, lxrRootsNew = lxrRootsNew, lxrRootsOld
+	trace := lxrTraceDue()
+	if trace || !lxrLazy {
+		lxrDrain(0)
+	}
 	tDecs := gcStatsNow()
-	if lxrTraceDue() {
-		lxrBackupTrace() // cycles and stuck counts
+	if trace {
+		lxrBackupTrace() // cycles and stuck counts, over exact counts (design L3 s2, review finding 2)
 	}
 	tTrace := gcStatsNow()
 
@@ -433,11 +430,99 @@ func lxrPause() {
 
 	end := gcStatsNow()
 	gcStatsRecord(start, end, end)
-	lxrReportPause(start, tRoots, tLogs, tPromote, tDecs, tTrace, end, lxrEntriesFlushed-entries)
+	lxrReportPause(start, tDrain, tRoots, tLogs, tPromote, tDecs, tTrace, end, lxrEntriesFlushed-entries)
+	lxrNPromoted, lxrNKilled = 0, 0 // killed counts what slices freed since the last report too
 	gcNumGC++
 	immixAllocSince = 0
 	immixTrigger = immixNextTrigger()
 	immixMallocsAtGC = immixTotalMallocs()
+}
+
+// ---- lazy decrements (design L3 section 2) --------------------------------------------------------
+
+var (
+	lxrLazy        = true           // leave a paced pause's decrements to slices
+	lxrSliceBudget = int64(100_000) // nanoseconds a slice may take
+	lxrPending     lxrList          // decrements not yet applied
+
+	// what the slices since the last pause did (reported by the stats build)
+	lxrSlices                  uintptr
+	lxrSliceTotal, lxrSliceMax int64
+)
+
+// lxrDrain applies pending decrements and frees what reaches zero, for at most budget nanoseconds, or
+// until nothing is left if budget is 0. It reports whether nothing is left.
+func lxrDrain(budget int64) bool {
+	var deadline int64
+	if budget != 0 {
+		deadline = nanotime() + budget
+	}
+	for n := 0; ; n++ {
+		if budget != 0 && n&255 >= 224 && nanotime() >= deadline {
+			return false
+		}
+		if lxrKill.obj != 0 {
+			lxrKillStep()
+			n += 31 // a chunk (up to 256 slots) weighs as much as 32 single decrements
+			continue
+		}
+		if e, ok := lxrKilled.pop(); ok {
+			obj, kind := e&^(immixGranule-1), e&(immixGranule-1)
+			lay, payload, n := lxrPayload(obj, kind)
+			if lay == uintptr(gclayout.Conservative) || gcLayout(lay).pointerFree() {
+				n = 0
+			}
+			lxrKill = lxrKillState{obj, kind, lay, payload, n, lxrChunkBytes(lay)}
+			continue
+		}
+		e, ok := lxrPending.pop()
+		if !ok {
+			return true
+		}
+		lxrDec(e&^(immixGranule-1), e&(immixGranule-1))
+	}
+}
+
+// The object being freed: its slots are released a chunk at a time, so that one large array does not
+// make a slice overrun its budget.
+type lxrKillState struct{ obj, kind, lay, payload, left, chunk uintptr }
+
+var lxrKill lxrKillState
+
+// lxrChunkBytes is a whole number of elements of the layout, about 2 KiB.
+func lxrChunkBytes(lay uintptr) uintptr {
+	elem := immixElemSize(lay)
+	if elem == 0 {
+		return 2048
+	}
+	return max(elem, 2048/elem*elem)
+}
+
+func lxrKillStep() {
+	k := &lxrKill
+	if k.left != 0 {
+		n := min(k.left, k.chunk)
+		lxrScanSlots(k.lay, k.payload, n, lxrReleaseSlot)
+		k.payload += n
+		k.left -= n
+		return
+	}
+	lxrNKilled++
+	lxrFree(k.obj, k.kind)
+	k.obj = 0
+}
+
+// lxrSlice runs a slice of the pending work. Called from the allocation slow paths with gcLock held.
+func lxrSlice() {
+	if lxrPending.top == 0 && lxrKilled.top == 0 && lxrKill.obj == 0 {
+		return
+	}
+	t := nanotime()
+	lxrDrain(lxrSliceBudget)
+	d := nanotime() - t
+	lxrSlices++
+	lxrSliceTotal += d
+	lxrSliceMax = max(lxrSliceMax, d)
 }
 
 // ---- lists --------------------------------------------------------------------------------------

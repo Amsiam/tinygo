@@ -18,3 +18,5 @@ func lxrHandOut(start, end uintptr) {}
 func lxrStackDone(stack uintptr) {}
 
 func lxrRequestTrace() {}
+
+func lxrSlice() {}

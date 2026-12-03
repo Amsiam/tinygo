@@ -358,6 +358,7 @@ func immixClearRange(start, end uintptr) {
 func immixRefillSmall(th *immixThread) {
 	gcLock.Lock()
 	collected := immixMaybeCollect(0)
+	lxrSlice()
 	var start, end uintptr
 	dirty := true
 	for {
@@ -416,6 +417,7 @@ func immixTakeHoleFit(n uintptr) (start, end uintptr, ok bool) {
 func immixRefillOverflow(th *immixThread, total uintptr) {
 	gcLock.Lock()
 	collected := immixMaybeCollect(0)
+	lxrSlice()
 	blk, dirty, ok := immixTakeBlocks(1)
 	for !ok {
 		if start, end, found := immixTakeHoleFit((total + immixLineSize - 1) >> immixLineShift); found {
@@ -498,6 +500,7 @@ func immixAllocLarge(th *immixThread, total, lay, size uintptr) unsafe.Pointer {
 	n := immixRoundUp(total, immixBlockSize) >> immixBlockShift
 	gcLock.Lock()
 	collected := immixMaybeCollect(n << immixBlockShift)
+	lxrSlice()
 	blk, dirty, ok := immixTakeBlocks(n)
 	for !ok { // under a heap limit the free runs may be too short even after a collection (no moving)
 		collected = immixHeapFull(collected)
