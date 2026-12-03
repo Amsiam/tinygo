@@ -451,6 +451,7 @@ func immixHeapFull(collected bool) bool {
 		immixReportOOM()
 		runtimeFatal("out of memory")
 	}
+	lxrRequestTrace() // a full heap: reference counting alone may not be enough
 	immixCollect()
 	return true
 }
@@ -549,7 +550,9 @@ func setHeapEnd(newHeapEnd uintptr) {}
 func immixMaybeCollect(extra uintptr) bool {
 	if immixAllocSince+extra >= immixTrigger {
 		immixCollect()
-		return true
+		// Under reference counting a paced pause may leave cyclic garbage: it does not count as the
+		// collection after which a full heap means out of memory (immixHeapFull then traces).
+		return !lxrRCMode
 	}
 	return false
 }
@@ -557,6 +560,7 @@ func immixMaybeCollect(extra uintptr) bool {
 // GC runs a garbage collection cycle.
 func GC() {
 	gcLock.Lock()
+	lxrRequestTrace()
 	immixCollect()
 	gcLock.Unlock()
 }

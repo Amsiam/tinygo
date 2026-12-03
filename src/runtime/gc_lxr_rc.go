@@ -16,9 +16,10 @@ package runtime
 //     zero gives back the counts of its own slots, and so on,
 //  5. frees the lines no counted object covers, and empties the "young" marks.
 //
+// Cycles, and counts stuck at 3, are reclaimed by the backup trace (gc_lxr_backup.go).
+//
 // An object allocated since the last pause is young: it has count zero and lies in a line marked by
-// lxrHandOut. An object with count zero anywhere else is dead and no word can revive it. Cycles and
-// counts stuck at 3 are not reclaimed yet (T-043).
+// lxrHandOut. An object with count zero anywhere else is dead and no word can revive it.
 
 import (
 	"internal/gclayout"
@@ -28,14 +29,20 @@ import (
 const lxrRCMode = true
 
 const (
-	lxrPhaseOff    = iota
-	lxrPhaseRoot   // every word that refers to an object counts it until the next pause
-	lxrPhaseSlot   // scanning the slots of a promoted object
-	lxrPhaseKill   // scanning the slots of a dead object
-	lxrPhaseVerify // checking the books after a pause (-tags=gcimmix_verify)
+	lxrPhaseOff       = iota
+	lxrPhaseRoot      // every word that refers to an object counts it until the next pause
+	lxrPhaseSlot      // scanning the slots of a promoted object
+	lxrPhaseKill      // scanning the slots of a dead object
+	lxrPhaseVerify    // checking the books after a pause (-tags=gcimmix_verify)
+	lxrPhaseTraceRoot // backup trace (gc_lxr_backup.go): a word of a root or conservative range
+	lxrPhaseTraceSlot // backup trace: a slot of a reached object
+	lxrPhaseRecount   // backup trace: counting the slots of the surviving objects again
 )
 
 var lxrPhase uint8
+
+// Counters of the work of the current pause (reported by the stats build).
+var lxrNPromoted, lxrNKilled uintptr
 
 // All lists live outside the collected heap.
 var (
@@ -136,6 +143,8 @@ func lxrVisit(slot, value uintptr) {
 		}
 	case lxrPhaseVerify:
 		lxrVerifyWord(slot, value)
+	default:
+		lxrVisitBackup(slot, value)
 	}
 }
 
@@ -205,6 +214,7 @@ func lxrPromoteAll() {
 		}
 		obj, kind := e&^(immixGranule-1), e&(immixGranule-1)
 		lay, payload, n := lxrPayload(obj, kind)
+		lxrNPromoted++
 		switch {
 		case lay == uintptr(gclayout.Conservative):
 			lxrConservative.push(e)
@@ -232,22 +242,30 @@ func lxrKillAll() {
 			lxrPhase = lxrPhaseKill
 			gcLayout(lay).scan(payload, n)
 		}
-		bytes := lxrObjectBytes(obj, kind)
-		immixLiveBytes -= uint64(bytes)
-		immixLiveObjects--
-		if kind == immixKindLarge {
-			lxrClearLines(obj, obj+bytes)
-			continue
-		}
-		lxrTrailingLines(obj, kind, 0)
-		for a := obj; a < obj+bytes; a += 8 {
-			lxrBitClear(&lxrUnlog, a)
-			lxrBitClear(&lxrCounted, a)
-		}
-		g := (obj - immixBase) >> immixGranuleShift
-		p := (*uint8)(unsafe.Pointer(immixStarts.base + g>>2))
-		*p &^= 3 << ((g & 3) * 2) // no word may resolve to it again
+		lxrNKilled++
+		lxrFree(obj, kind)
 	}
+}
+
+// lxrFree removes a dead object from the books: nothing can resolve to it any more, and the sweep sees
+// its space as unused.
+func lxrFree(obj, kind uintptr) {
+	bytes := lxrObjectBytes(obj, kind)
+	immixLiveBytes -= uint64(bytes)
+	immixLiveObjects--
+	if kind == immixKindLarge {
+		lxrClearLines(obj, obj+bytes)
+		return
+	}
+	lxrRCSet(obj, 0)
+	lxrTrailingLines(obj, kind, 0)
+	for a := obj; a < obj+bytes; a += 8 {
+		lxrBitClear(&lxrUnlog, a)
+		lxrBitClear(&lxrCounted, a)
+	}
+	g := (obj - immixBase) >> immixGranuleShift
+	p := (*uint8)(unsafe.Pointer(immixStarts.base + g>>2))
+	*p &^= 3 << ((g & 3) * 2) // no word may resolve to it again
 }
 
 // lxrSweep describes the heap to the sweep of the tracing collector: a line is occupied if any count in
@@ -277,6 +295,8 @@ func lxrSweep() {
 // lxrPause is a collection. Called with gcLock held.
 func lxrPause() {
 	start := gcStatsNow()
+	lxrNPromoted, lxrNKilled = 0, 0
+	entries := lxrEntriesFlushed
 
 	memzero(unsafe.Pointer(immixMarks.base), immixTop<<(immixBlockShift-immixGranuleShift-3)) // lxrFirstRoot
 	lxrPhase = lxrPhaseRoot
@@ -295,8 +315,11 @@ func lxrPause() {
 		lxrScanConservative(obj, kind)
 	}
 	lxrConservative, lxrKept = lxrKept, lxrConservative
+	tRoots := gcStatsNow()
 	lxrFlushLogs() // lxrApplyEntry
+	tLogs := gcStatsNow()
 	lxrPromoteAll()
+	tPromote := gcStatsNow()
 
 	for {
 		e, ok := lxrRootsOld.pop()
@@ -315,6 +338,11 @@ func lxrPause() {
 	lxrKillAll()
 	lxrPhase = lxrPhaseOff
 	lxrRootsOld, lxrRootsNew = lxrRootsNew, lxrRootsOld
+	tDecs := gcStatsNow()
+	if lxrTraceDue() {
+		lxrBackupTrace() // cycles and stuck counts
+	}
+	tTrace := gcStatsNow()
 
 	// forget the conservative objects that died
 	for {
@@ -340,6 +368,7 @@ func lxrPause() {
 
 	end := gcStatsNow()
 	gcStatsRecord(start, end, end)
+	lxrReportPause(start, tRoots, tLogs, tPromote, tDecs, tTrace, end, lxrEntriesFlushed-entries)
 	gcNumGC++
 	immixAllocSince = 0
 	immixTrigger = immixNextTrigger()

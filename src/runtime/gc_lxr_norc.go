@@ -16,3 +16,5 @@ func lxrVisit(slot, value uintptr) {}
 func lxrHandOut(start, end uintptr) {}
 
 func lxrStackDone(stack uintptr) {}
+
+func lxrRequestTrace() {}

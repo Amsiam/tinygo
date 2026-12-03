@@ -1,0 +1,179 @@
+//go:build gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none) && !lxr_trace
+
+package runtime
+
+// The backup trace (design L2 section 7). Reference counting never frees a cycle, and a count that reached
+// 3 stays. At the end of a pause, when the counted heap has grown enough since the last trace (or the heap
+// is full, or the program called runtime.GC), the heap is traced from the roots, every counted object that
+// is not reached is freed, and the counts of the others are computed again from what refers to them now.
+//
+// The trace runs after the pause has applied everything, so the books are exact: a slot of a counted
+// object is marked counted exactly when it refers to a counted object. The trace follows those slots, and
+// the words of roots and of reached objects without a precise layout. The root set it finds replaces the
+// one of the pause: a stack that nothing refers to any more is no longer a root.
+
+import (
+	"internal/gclayout"
+	"unsafe"
+)
+
+const lxrTraceFloor = 8 << 20 // no trace for a counted heap smaller than this
+
+var (
+	lxrTraceWanted    bool
+	lxrLiveAfterTrace uint64
+	lxrNTraceFreed    uintptr
+	lxrWork, lxrSeen  lxrList // to scan; all reached objects
+)
+
+// lxrRequestTrace makes the next pause end with a backup trace.
+func lxrRequestTrace() { lxrTraceWanted = true }
+
+// lxrTraceDue: pacing. GOGC applies to the counted heap as it does to the allocation between pauses:
+// by default a trace runs when the counted bytes have doubled since the last one.
+func lxrTraceDue() bool {
+	if lxrTraceWanted {
+		return true
+	}
+	if immixPacingOff {
+		return false
+	}
+	limit := lxrLiveAfterTrace + lxrLiveAfterTrace*immixPercent/100
+	return immixLiveBytes > max(limit, lxrTraceFloor)
+}
+
+// lxrLive returns the counted object containing the address, if any.
+func lxrLive(addr uintptr) (obj, kind uintptr) {
+	obj, kind = immixResolve(addr)
+	if obj != 0 && lxrRCGet(obj) == 0 {
+		return 0, 0
+	}
+	return obj, kind
+}
+
+func lxrMarked(obj uintptr) (p *uint64, m uint64) {
+	g := (obj - immixBase) >> immixGranuleShift
+	return (*uint64)(unsafe.Pointer(immixMarks.base + (g>>6)<<3)), 1 << (g & 63)
+}
+
+func lxrReach(obj, kind uintptr) {
+	if w, m := lxrMarked(obj); *w&m == 0 {
+		*w |= m
+		lxrWork.push(obj | kind)
+	}
+}
+
+func lxrVisitBackup(slot, value uintptr) {
+	switch lxrPhase {
+	case lxrPhaseTraceRoot:
+		if obj, kind := lxrLive(value); obj != 0 {
+			// Once in the root set. The counted bit of the header word, which is never a slot, notes it.
+			if !lxrBitSet(&lxrCounted, obj) {
+				lxrRootsOld.push(obj | kind)
+			}
+			lxrReach(obj, kind)
+		}
+	case lxrPhaseTraceSlot:
+		if lxrBitGet(&lxrCounted, slot) {
+			obj, kind := lxrLive(value)
+			if obj == 0 {
+				lxrBroken("backup trace: a counted slot refers to nothing", slot, value)
+			}
+			lxrReach(obj, kind)
+		}
+	case lxrPhaseRecount:
+		if lxrBitGet(&lxrCounted, slot) {
+			obj, _ := immixResolve(value)
+			lxrRCInc(obj)
+		}
+	}
+}
+
+func lxrBackupTrace() {
+	lxrTraceWanted = false
+	lxrNTraceFreed = 0
+	for {
+		if _, ok := lxrRootsOld.pop(); !ok {
+			break
+		}
+	}
+	memzero(unsafe.Pointer(immixMarks.base), immixTop<<(immixBlockShift-immixGranuleShift-3))
+
+	lxrPhase = lxrPhaseTraceRoot
+	gcMarkReachable()
+	for {
+		e, ok := lxrWork.pop()
+		if !ok {
+			break
+		}
+		lxrSeen.push(e)
+		lay, payload, n := lxrPayload(e&^(immixGranule-1), e&(immixGranule-1))
+		if lay == uintptr(gclayout.Conservative) {
+			lxrPhase = lxrPhaseTraceRoot
+			markRoots(payload, payload+n)
+		} else if !gcLayout(lay).pointerFree() {
+			lxrPhase = lxrPhaseTraceSlot
+			gcLayout(lay).scan(payload, n)
+		}
+	}
+
+	// Free what was not reached; the rest starts again from zero.
+	for b := uintptr(0); b < immixTop; b++ {
+		switch immixEntry(b).state {
+		case immixBlockImmix:
+			first := (immixBlockAddr(b) - immixBase) >> immixGranuleShift
+			for g := first; g < first+immixBlockSize>>immixGranuleShift; g += 4 {
+				by := *(*uint8)(unsafe.Pointer(immixStarts.base + g>>2))
+				for i := uintptr(0); by != 0; i, by = i+1, by>>2 {
+					if kind := uintptr(by & 3); kind != 0 {
+						lxrRetire(immixBase+(g+i)<<immixGranuleShift, kind)
+					}
+				}
+			}
+		case immixBlockLosHead:
+			lxrRetire(immixBlockAddr(b), immixKindLarge)
+		}
+	}
+
+	// Count again: one for the roots, one for every counted slot of a survivor.
+	for {
+		e, ok := lxrRootsOld.pop()
+		if !ok {
+			break
+		}
+		obj := e &^ (immixGranule - 1)
+		if w, m := lxrMarked(obj); *w&m == 0 {
+			lxrBroken("backup trace: the root set holds an object the trace did not reach", obj, 0)
+		}
+		lxrRCInc(obj)
+		lxrBitClear(&lxrCounted, obj)
+		lxrKept.push(e)
+	}
+	lxrRootsOld, lxrKept = lxrKept, lxrRootsOld
+	for {
+		e, ok := lxrSeen.pop()
+		if !ok {
+			break
+		}
+		lay, payload, n := lxrPayload(e&^(immixGranule-1), e&(immixGranule-1))
+		if lay != uintptr(gclayout.Conservative) && !gcLayout(lay).pointerFree() {
+			lxrPhase = lxrPhaseRecount
+			gcLayout(lay).scan(payload, n)
+		}
+	}
+	lxrPhase = lxrPhaseOff
+	lxrLiveAfterTrace = immixLiveBytes
+}
+
+// lxrRetire deals with one object after the trace.
+func lxrRetire(obj, kind uintptr) {
+	if lxrRCGet(obj) == 0 {
+		return // already dead
+	}
+	if w, m := lxrMarked(obj); *w&m == 0 {
+		lxrNTraceFreed++
+		lxrFree(obj, kind)
+		return
+	}
+	lxrRCSet(obj, 0)
+}
