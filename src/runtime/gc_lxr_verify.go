@@ -20,6 +20,9 @@ var lxrToCheck lxrList
 
 func lxrVerifyWord(slot, value uintptr) {
 	obj, kind := immixResolve(value)
+	if o, k := lxrFind(value); o != obj || (obj != 0 && k != kind) {
+		lxrBroken("verify: lxrFind and immixResolve disagree", slot, value)
+	}
 	live := obj != 0 && lxrRCGet(obj) != 0
 	if slot != 0 && lxrSlotChecked {
 		if counted := lxrBitGet(&lxrCounted, slot); counted != live {

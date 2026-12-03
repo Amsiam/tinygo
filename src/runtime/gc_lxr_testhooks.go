@@ -32,3 +32,7 @@ func lxrTestCountedSet(p unsafe.Pointer) { lxrBitSet(&lxrCounted, uintptr(p)) }
 
 // lxrTestThreadBytes is the memory used for thread states.
 func lxrTestThreadBytes() uintptr { return immixThreadTop }
+
+func lxrTestClearBits(t int, p unsafe.Pointer, n uintptr) {
+	lxrClearBits(lxrTestTable(t), uintptr(p), uintptr(p)+n)
+}

@@ -44,7 +44,7 @@ func lxrTraceDue() bool {
 
 // lxrLive returns the counted object containing the address, if any.
 func lxrLive(addr uintptr) (obj, kind uintptr) {
-	obj, kind = immixResolve(addr)
+	obj, kind = lxrFind(addr)
 	if obj != 0 && lxrRCGet(obj) == 0 {
 		return 0, 0
 	}
@@ -83,7 +83,7 @@ func lxrVisitBackup(slot, value uintptr) {
 		}
 	case lxrPhaseRecount:
 		if lxrBitGet(&lxrCounted, slot) {
-			obj, _ := immixResolve(value)
+			obj, _ := lxrFind(value)
 			lxrRCInc(obj)
 		}
 	}

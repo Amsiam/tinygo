@@ -61,10 +61,34 @@ func lxrHandOut(start, end uintptr) {
 	}
 }
 
+// lxrFind is immixResolve with a short way for the usual word, the address that alloc returned: then
+// the object's header is right before it, and no walk over the start map or size computation is needed.
+func lxrFind(addr uintptr) (obj, kind uintptr) {
+	off := addr - immixBase
+	if off < immixTop<<immixBlockShift && immixEntry(off>>immixBlockShift).state == immixBlockImmix {
+		g := off >> immixGranuleShift
+		switch addr & (immixGranule - 1) {
+		case 8: // the payload of an object with an 8-byte header starts in the object's first granule
+			if lxrStartKind(g) == immixKindHdr8 {
+				return addr - 8, immixKindHdr8
+			}
+		case 0: // the payload behind a 16-byte header starts one granule after the object
+			if off&(immixBlockSize-1) != 0 && lxrStartKind(g) == 0 && lxrStartKind(g-1) == immixKindHdr16 {
+				return addr - 16, immixKindHdr16
+			}
+		}
+	}
+	return immixResolve(addr)
+}
+
+func lxrStartKind(g uintptr) uintptr {
+	return uintptr(*(*uint8)(unsafe.Pointer(immixStarts.base + g>>2))>>((g&3)*2)) & 3
+}
+
 // lxrResolve is immixResolve without the dead: it returns the object containing the address if it is
 // counted or young.
 func lxrResolve(addr uintptr) (obj, kind uintptr) {
-	obj, kind = immixResolve(addr)
+	obj, kind = lxrFind(addr)
 	if obj != 0 && lxrRCGet(obj) == 0 && *lxrLineYoung(obj) == 0 {
 		return 0, 0
 	}
@@ -135,7 +159,7 @@ func lxrVisit(slot, value uintptr) {
 		lxrCountSlot(slot, value)
 	case lxrPhaseKill:
 		if lxrBitGet(&lxrCounted, slot) {
-			obj, kind := immixResolve(value)
+			obj, kind := lxrFind(value)
 			if obj == 0 {
 				lxrBroken("a counted slot of a dead object refers to nothing", slot, value)
 			}
@@ -171,6 +195,51 @@ func lxrStackDone(stack uintptr) {
 	}
 }
 
+// lxrScanSlots calls f for every pointer slot of a precisely described object: the same walk as
+// gcLayout.scan, without going through markRoot for every word.
+func lxrScanSlots(lay, start, n uintptr, f func(slot, value uintptr)) {
+	if lay&1 != 0 {
+		size := (lay >> 1) & (1<<sizeFieldBits - 1) * 8
+		mask := lay >> (1 + sizeFieldBits)
+		if size == 0 {
+			return
+		}
+		for ; n >= size; start, n = start+size, n-size {
+			for m, a := mask, start; m != 0; m, a = m>>1, a+8 {
+				if m&1 != 0 {
+					f(a, *(*uintptr)(unsafe.Pointer(a)))
+				}
+			}
+		}
+		return
+	}
+	words := *(*uintptr)(unsafe.Pointer(lay))
+	bitmap := lay + 8
+	size := words * 8
+	if size == 0 {
+		return
+	}
+	for ; n >= size; start, n = start+size, n-size {
+		for i := uintptr(0); i < words; i++ {
+			if *(*uint8)(unsafe.Pointer(bitmap + i>>3))&(1<<(i&7)) != 0 {
+				a := start + i*8
+				f(a, *(*uintptr)(unsafe.Pointer(a)))
+			}
+		}
+	}
+}
+
+// lxrReleaseSlot takes back the count a slot of a dead object holds.
+func lxrReleaseSlot(slot, value uintptr) {
+	if lxrBitGet(&lxrCounted, slot) {
+		obj, kind := lxrFind(value)
+		if obj == 0 {
+			lxrBroken("a counted slot of a dead object refers to nothing", slot, value)
+		}
+		lxrDec(obj, kind)
+	}
+}
+
 // lxrCountSlot counts what a heap slot holds now, records whether it did (D-019) and arms the slot.
 func lxrCountSlot(slot, value uintptr) {
 	if obj, kind := lxrResolve(value); obj != 0 {
@@ -185,7 +254,7 @@ func lxrCountSlot(slot, value uintptr) {
 func lxrApplyEntry(e lxrEntry) {
 	slot := e.slot &^ 1
 	if e.slot&1 != 0 {
-		obj, kind := immixResolve(e.old) // alive: this slot's count has not been taken back yet
+		obj, kind := lxrFind(e.old) // alive: this slot's count has not been taken back yet
 		if obj == 0 || lxrRCGet(obj) == 0 {
 			lxrBroken("a counted old value refers to nothing", slot, e.old)
 		}
@@ -222,8 +291,7 @@ func lxrPromoteAll() {
 		case lay == 0:
 			lxrBroken("an object without a layout was promoted", obj, 0) // only possible with threads
 		case !gcLayout(lay).pointerFree():
-			lxrPhase = lxrPhaseSlot
-			gcLayout(lay).scan(payload, n)
+			lxrScanSlots(lay, payload, n, lxrCountSlot)
 		}
 	}
 }
@@ -239,8 +307,7 @@ func lxrKillAll() {
 		obj, kind := e&^(immixGranule-1), e&(immixGranule-1)
 		lay, payload, n := lxrPayload(obj, kind)
 		if lay != uintptr(gclayout.Conservative) && !gcLayout(lay).pointerFree() {
-			lxrPhase = lxrPhaseKill
-			gcLayout(lay).scan(payload, n)
+			lxrScanSlots(lay, payload, n, lxrReleaseSlot)
 		}
 		lxrNKilled++
 		lxrFree(obj, kind)
@@ -259,10 +326,8 @@ func lxrFree(obj, kind uintptr) {
 	}
 	lxrRCSet(obj, 0)
 	lxrTrailingLines(obj, kind, 0)
-	for a := obj; a < obj+bytes; a += 8 {
-		lxrBitClear(&lxrUnlog, a)
-		lxrBitClear(&lxrCounted, a)
-	}
+	lxrClearBits(&lxrUnlog, obj, obj+bytes)
+	lxrClearBits(&lxrCounted, obj, obj+bytes)
 	g := (obj - immixBase) >> immixGranuleShift
 	p := (*uint8)(unsafe.Pointer(immixStarts.base + g>>2))
 	*p &^= 3 << ((g & 3) * 2) // no word may resolve to it again

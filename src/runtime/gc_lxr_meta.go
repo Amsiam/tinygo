@@ -13,10 +13,7 @@ package runtime
 // Nothing here is used by the collector yet: -gc=lxr still collects by tracing, as -gc=immix does.
 // The accessors take heap addresses; the caller checks that an address is in the heap.
 
-import (
-	"sync/atomic"
-	"unsafe"
-)
+import "unsafe"
 
 const (
 	lxrRCStuck = 3
@@ -103,45 +100,31 @@ func lxrRCDec(addr uintptr) uint8 {
 }
 
 // ---- bit tables ---------------------------------------------------------------------------------
-// Mutators change unlog bits concurrently (several words share a byte), so changes are atomic.
+// The operations are in gc_lxr_bits_atomic.go and gc_lxr_bits_plain.go.
 
 func lxrBit(table *immixRegion, addr uintptr) (p *uint32, mask uint32) {
 	word := (addr - immixBase) >> 3
 	return (*uint32)(unsafe.Pointer(table.base + (word>>5)<<2)), 1 << (word & 31)
 }
 
-func lxrBitGet(table *immixRegion, addr uintptr) bool {
-	p, m := lxrBit(table, addr)
-	return atomic.LoadUint32(p)&m != 0
-}
-
-// lxrBitSet sets the bit of the word at addr and reports whether it was set before.
-func lxrBitSet(table *immixRegion, addr uintptr) bool {
-	p, m := lxrBit(table, addr)
-	for {
-		v := atomic.LoadUint32(p)
-		if v&m != 0 {
-			return true
-		}
-		if atomic.CompareAndSwapUint32(p, v, v|m) {
-			return false
-		}
+// lxrClearBits clears the bits of the heap words in [start, end), both word aligned.
+func lxrClearBits(table *immixRegion, start, end uintptr) {
+	if start >= end {
+		return
 	}
-}
-
-// lxrBitClear clears the bit and reports whether it was set before: of several threads that clear
-// one set bit, exactly one gets true (the barrier's log winner).
-func lxrBitClear(table *immixRegion, addr uintptr) bool {
-	p, m := lxrBit(table, addr)
-	for {
-		v := atomic.LoadUint32(p)
-		if v&m == 0 {
-			return false
-		}
-		if atomic.CompareAndSwapUint32(p, v, v&^m) {
-			return true
-		}
+	first, last := (start-immixBase)>>3, (end-immixBase)>>3-1 // first and last word
+	low := ^uint32(0) << (first & 31)
+	high := ^uint32(0) >> (31 - last&31)
+	p := func(word uintptr) *uint32 { return (*uint32)(unsafe.Pointer(table.base + (word>>5)<<2)) }
+	if first>>5 == last>>5 {
+		lxrWordClear(p(first), low&high)
+		return
 	}
+	lxrWordClear(p(first), low)
+	for w := (first | 31) + 1; w>>5 < last>>5; w += 32 {
+		*p(w) = 0 // every word of the heap behind it belongs to the range
+	}
+	lxrWordClear(p(last), high)
 }
 
 // lxrClearLines zeroes every table for the line-aligned heap range [start, end). Only while no
