@@ -18,6 +18,8 @@ import (
 
 var lxrToCheck lxrList
 
+var lxrVerifyStaleWords uint64 // see lxrVerifyWord; printed at exit by tests through lxrTestStaleWords
+
 func lxrVerifyWord(slot, value uintptr) {
 	obj, kind := immixResolve(value)
 	if o, k := lxrFind(value); o != obj || (obj != 0 && k != kind) {
@@ -37,6 +39,16 @@ func lxrVerifyWord(slot, value uintptr) {
 	}
 	if !live {
 		return
+	}
+	if lxrTPhase == lxrTFinishing && !lxrTIsMarked(obj) {
+		if slot == 0 {
+			// A word of a stack or conservative object that appeared after the trace's last marking pause
+			// and resolves into a condemned object: no real reference can (design L3 s3), so it is a stale
+			// or integer word. Counted, not fatal; such words are not followed.
+			lxrVerifyStaleWords++
+			return
+		}
+		lxrBroken("verify: the sliced trace is about to free a reachable object", slot, value)
 	}
 	g := (obj - immixBase) >> immixGranuleShift
 	w := (*uint64)(unsafe.Pointer(immixMarks.base + (g>>6)<<3))

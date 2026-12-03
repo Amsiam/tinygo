@@ -92,6 +92,9 @@ func lxrResolve(addr uintptr) (obj, kind uintptr) {
 	if obj != 0 && lxrRCGet(obj) == 0 && *lxrLineYoung(obj) == 0 {
 		return 0, 0
 	}
+	if obj != 0 && lxrTPhase == lxrTFinishing && lxrRCGet(obj) != 0 && !lxrTIsMarked(obj) {
+		return 0, 0 // garbage by the finished trace, about to be freed (design L3 s3, review finding 5)
+	}
 	return obj, kind
 }
 
@@ -136,6 +139,9 @@ func lxrInc(obj, kind uintptr) {
 	immixLiveBytes += uint64(lxrObjectBytes(obj, kind))
 	immixLiveObjects++
 	lxrPromoted.push(obj | kind)
+	if lxrTPhase != lxrTOff {
+		lxrTMark(obj) // new since the snapshot: kept, not scanned ("allocate black")
+	}
 }
 
 func lxrDec(obj, kind uintptr) {
@@ -154,6 +160,11 @@ func lxrVisit(slot, value uintptr) {
 		if obj, kind := lxrResolve(value); obj != 0 && lxrFirstRoot(obj) {
 			lxrInc(obj, kind)
 			lxrRootsNew.push(obj | kind)
+			if lxrTPhase == lxrTMarking {
+				// conservative roots: a word that appeared after the snapshot is kept and scanned too
+				// (design review finding 4); finishing only begins once these are traced
+				lxrTReach(obj, kind)
+			}
 		}
 	case lxrPhaseSlot:
 		lxrCountSlot(slot, value)
@@ -236,6 +247,14 @@ func lxrReleaseSlot(slot, value uintptr) {
 		if obj == 0 {
 			lxrBroken("a counted slot of a dead object refers to nothing", slot, value)
 		}
+		switch lxrTPhase {
+		case lxrTMarking:
+			lxrTReach(obj, kind) // never lose what the snapshot reached through a dead object (finding 1)
+		case lxrTFinishing:
+			if !lxrTIsMarked(obj) {
+				return // the target dies with this object; the trace frees it
+			}
+		}
 		lxrDec(obj, kind)
 	}
 }
@@ -259,6 +278,9 @@ func lxrApplyEntry(e lxrEntry) {
 			lxrBroken("a counted old value refers to nothing", slot, e.old)
 		}
 		lxrDecs.push(obj | kind)
+		if lxrTPhase == lxrTMarking {
+			lxrTReach(obj, kind) // the value the slot held before: a snapshot edge (SATB)
+		}
 	}
 	lxrCountSlot(slot, *(*uintptr)(unsafe.Pointer(slot)))
 }
@@ -364,6 +386,9 @@ func lxrPause() {
 		if lxrRCGet(obj) == 0 {
 			continue // freed by a slice
 		}
+		if lxrTPhase == lxrTFinishing && !lxrTIsMarked(obj) {
+			continue // a goroutine stack that the trace found unreachable: freed by it
+		}
 		if lay, _, _ := lxrPayload(obj, kind); lay != uintptr(gclayout.Conservative) {
 			continue // the stack of a goroutine that has exited
 		}
@@ -396,13 +421,24 @@ func lxrPause() {
 	}
 	lxrPhase = lxrPhaseOff
 	lxrRootsOld, lxrRootsNew = lxrRootsNew, lxrRootsOld
-	trace := lxrTraceDue()
-	if trace || !lxrLazy {
+	// a full heap or runtime.GC, or every trace when the sliced trace is off: trace now, stop the world
+	if lxrTPhase != lxrTOff {
+		lxrTPauses++
+	}
+	sync := lxrTraceWanted || (!lxrSliced && lxrTPhase == lxrTOff && lxrTraceDue()) ||
+		lxrTPauses > lxrTMaxPauses // a sliced trace that does not progress (review 2, finding 5)
+	if sync || !lxrLazy {
 		lxrDrain(0)
 	}
 	tDecs := gcStatsNow()
-	if trace {
+	switch {
+	case sync:
+		lxrTAbandon()
 		lxrBackupTrace() // cycles and stuck counts, over exact counts (design L3 s2, review finding 2)
+	case lxrTPhase == lxrTMarking && lxrTWork.top == 0 && lxrTScan.obj == 0:
+		lxrTBeginFinish() // marking is complete: what is not marked is garbage
+	case lxrTPhase == lxrTOff && lxrTraceDue():
+		lxrTStart() // sliced trace from this pause's roots (design L3 s3)
 	}
 	tTrace := gcStatsNow()
 
@@ -443,6 +479,8 @@ func lxrPause() {
 var (
 	lxrLazy        = true           // leave a paced pause's decrements to slices
 	lxrSliceBudget = int64(100_000) // nanoseconds a slice may take
+	lxrTraceSlice  = int64(1)       // a slice that also traces may take this many budgets (1, 3, 10 measured: no gain)
+	lxrSliced      = true           // backup traces in slices (design L3 s3); false: stop the world
 	lxrPending     lxrList          // decrements not yet applied
 
 	// what the slices since the last pause did (reported by the stats build)
@@ -457,9 +495,12 @@ func lxrDrain(budget int64) bool {
 	if budget != 0 {
 		deadline = nanotime() + budget
 	}
-	for n := 0; ; n++ {
-		if budget != 0 && n&255 >= 224 && nanotime() >= deadline {
-			return false
+	for n, check := 0, 256; ; n++ {
+		if budget != 0 && n >= check { // n counts work units; the clock is read about every 256 of them
+			if nanotime() >= deadline {
+				return false
+			}
+			check = n + 256
 		}
 		if lxrKill.obj != 0 {
 			lxrKillStep()
@@ -467,12 +508,12 @@ func lxrDrain(budget int64) bool {
 			continue
 		}
 		if e, ok := lxrKilled.pop(); ok {
-			obj, kind := e&^(immixGranule-1), e&(immixGranule-1)
+			obj, kind := e&^(immixGranule-1), e&3
 			lay, payload, n := lxrPayload(obj, kind)
 			if lay == uintptr(gclayout.Conservative) || gcLayout(lay).pointerFree() {
 				n = 0
 			}
-			lxrKill = lxrKillState{obj, kind, lay, payload, n, lxrChunkBytes(lay)}
+			lxrKill = lxrKillState{obj, kind, lay, payload, n, lxrChunkBytes(lay), e&lxrFreedByTrace != 0}
 			continue
 		}
 		e, ok := lxrPending.pop()
@@ -485,7 +526,13 @@ func lxrDrain(budget int64) bool {
 
 // The object being freed: its slots are released a chunk at a time, so that one large array does not
 // make a slice overrun its budget.
-type lxrKillState struct{ obj, kind, lay, payload, left, chunk uintptr }
+type lxrKillState struct {
+	obj, kind, lay, payload, left, chunk uintptr
+	byTrace                              bool
+}
+
+// lxrFreedByTrace tags a lxrKilled entry put there by the sliced trace (kinds use the two low bits).
+const lxrFreedByTrace = 8
 
 var lxrKill lxrKillState
 
@@ -507,18 +554,30 @@ func lxrKillStep() {
 		k.left -= n
 		return
 	}
+	if k.byTrace {
+		// Condemned by the trace: released now, freed only when every condemned object is released, so
+		// that its memory cannot hold a new object while another condemned object still points at it.
+		lxrTCondemned.push(k.obj | k.kind)
+		k.obj = 0
+		return
+	}
 	lxrNKilled++
+	if lxrTScan.obj == k.obj {
+		lxrTScan.obj = 0 // the trace was scanning it (review 2, finding 3)
+	}
 	lxrFree(k.obj, k.kind)
 	k.obj = 0
 }
 
 // lxrSlice runs a slice of the pending work. Called from the allocation slow paths with gcLock held.
 func lxrSlice() {
-	if lxrPending.top == 0 && lxrKilled.top == 0 && lxrKill.obj == 0 {
+	if lxrPending.top == 0 && lxrKilled.top == 0 && lxrKill.obj == 0 && lxrTPhase == lxrTOff {
 		return
 	}
 	t := nanotime()
-	lxrDrain(lxrSliceBudget)
+	if lxrDrain(lxrSliceBudget) && lxrTPhase != lxrTOff {
+		lxrTStep(t + lxrSliceBudget*lxrTraceSlice)
+	}
 	d := nanotime() - t
 	lxrSlices++
 	lxrSliceTotal += d

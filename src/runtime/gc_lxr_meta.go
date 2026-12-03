@@ -9,6 +9,7 @@ package runtime
 //	unlog bits   1 bit per 8 B word        1: the next store to this word must be logged
 //	counted bits 1 bit per 8 B word        1: the value in this word was counted (D-019)
 //	young lines  1 byte per 256 B line     not 0: handed to an allocator since the last pause (D-022)
+//	trace marks  1 bit per 16 B granule    the sliced backup trace reached the object (design L3 s3)
 //
 // Nothing here is used by the collector yet: -gc=lxr still collects by tracing, as -gc=immix does.
 // The accessors take heap addresses; the caller checks that an address is in the heap.
@@ -22,14 +23,15 @@ const (
 	lxrRCShift    = immixGranuleShift + 2 // 4 counts per byte: 64 B
 	lxrBitShift   = 6                     // 8 words per byte: 64 B
 	lxrYoungShift = immixLineShift        // 256 B
+	lxrTMarkShift = immixGranuleShift + 3 // mark bits of the sliced trace, one per granule: 128 B
 )
 
-var lxrRC, lxrUnlog, lxrCounted, lxrYoung immixRegion
+var lxrRC, lxrUnlog, lxrCounted, lxrYoung, lxrTMarks immixRegion
 
 // lxrReserveMeta reserves the tables for a heap of the given size, all or nothing.
 func lxrReserveMeta(heap uintptr) bool {
-	sizes := [4]uintptr{heap >> lxrRCShift, heap >> lxrBitShift, heap >> lxrBitShift, heap >> lxrYoungShift}
-	var bases [4]uintptr
+	sizes := [5]uintptr{heap >> lxrRCShift, heap >> lxrBitShift, heap >> lxrBitShift, heap >> lxrYoungShift, heap >> lxrTMarkShift}
+	var bases [5]uintptr
 	for i := range sizes {
 		sizes[i] = immixRoundUp(sizes[i], 4096)
 		bases[i] = immixMap(sizes[i])
@@ -44,6 +46,7 @@ func lxrReserveMeta(heap uintptr) bool {
 	lxrUnlog = immixRegion{base: bases[1], reserved: sizes[1]}
 	lxrCounted = immixRegion{base: bases[2], reserved: sizes[2]}
 	lxrYoung = immixRegion{base: bases[3], reserved: sizes[3]}
+	lxrTMarks = immixRegion{base: bases[4], reserved: sizes[4]}
 	return true
 }
 
@@ -53,6 +56,7 @@ func lxrCommitMeta(n uintptr) {
 	lxrUnlog.ensure(n << (immixBlockShift - lxrBitShift))
 	lxrCounted.ensure(n << (immixBlockShift - lxrBitShift))
 	lxrYoung.ensure(n << (immixBlockShift - lxrYoungShift))
+	lxrTMarks.ensure(n << (immixBlockShift - lxrTMarkShift))
 	lxrPublishBarrier()
 }
 

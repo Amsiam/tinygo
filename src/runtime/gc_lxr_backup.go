@@ -19,6 +19,11 @@ import (
 
 const lxrTraceFloor = 8 << 20 // no trace for a counted heap smaller than this
 
+// lxrTraceShare is the part, in percent, of the growth GOGC allows that may pass before a sliced trace
+// starts (a stop-the-world trace waits for all of it). A sliced trace frees later, so it starts earlier:
+// 100, 50 and 25 were measured on a cyclic test (peak RSS 154, 133, 107 MB); 50 is a compromise.
+var lxrTraceShare uint64 = 50
+
 var (
 	lxrTraceWanted    bool
 	lxrLiveAfterTrace uint64
@@ -38,7 +43,11 @@ func lxrTraceDue() bool {
 	if immixPacingOff {
 		return false
 	}
-	limit := lxrLiveAfterTrace + lxrLiveAfterTrace*immixPercent/100
+	share := uint64(100)
+	if lxrSliced {
+		share = lxrTraceShare
+	}
+	limit := lxrLiveAfterTrace + lxrLiveAfterTrace*immixPercent*share/10000
 	return immixLiveBytes > max(limit, lxrTraceFloor)
 }
 
