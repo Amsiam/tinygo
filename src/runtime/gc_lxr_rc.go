@@ -571,7 +571,7 @@ func lxrKillStep() {
 
 // lxrSlice runs a slice of the pending work. Called from the allocation slow paths with gcLock held.
 func lxrSlice() {
-	if lxrPending.top == 0 && lxrKilled.top == 0 && lxrKill.obj == 0 && lxrTPhase == lxrTOff {
+	if lxrManual || lxrPending.top == 0 && lxrKilled.top == 0 && lxrKill.obj == 0 && lxrTPhase == lxrTOff {
 		return
 	}
 	t := nanotime()
