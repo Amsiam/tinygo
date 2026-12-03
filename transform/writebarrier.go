@@ -30,6 +30,11 @@ const (
 	writeBarrierSlowFunc = "runtime.gcWriteBarrierSlow" // slow path of check and full
 	unlogTableGlobal     = "runtime.gcBarrierUnlog"     // stand-in table of unlogged bits, one bit per 8-byte word
 
+	// -gc=lxr has real unlog bits: one per word of the heap, found with these three runtime variables.
+	lxrStartGlobal = "runtime.lxrFastStart" // first byte of the heap
+	lxrSpanGlobal  = "runtime.lxrFastSpan"  // bytes the heap may grow to
+	lxrTableGlobal = "runtime.lxrFastTable" // address of the unlog bits
+
 	// PointerBulkMetadata is the metadata kind the compiler attaches to a bulk operation that moves
 	// pointers (compiler.markPointerBulk uses the same name).
 	PointerBulkMetadata = "tinygo.ptrbulk"
@@ -370,7 +375,9 @@ func ExpandWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error
 	barrier := mod.NamedFunction(writeBarrierFunc)
 	slow := mod.NamedFunction(writeBarrierSlowFunc)
 	table := mod.NamedGlobal(unlogTableGlobal)
-	if barrier.IsNil() || slow.IsNil() || table.IsNil() {
+	lxrStart, lxrSpan, lxrTable := mod.NamedGlobal(lxrStartGlobal), mod.NamedGlobal(lxrSpanGlobal), mod.NamedGlobal(lxrTableGlobal)
+	exact := !lxrStart.IsNil() && !lxrSpan.IsNil() && !lxrTable.IsNil()
+	if barrier.IsNil() || slow.IsNil() || (table.IsNil() && !exact) {
 		return stats, fmt.Errorf("-gc-barrier=%s needs %s, %s and %s in the runtime (build tag gc.barrier.%s)", mode, writeBarrierFunc, writeBarrierSlowFunc, unlogTableGlobal, mode)
 	}
 	ctx := mod.Context()
@@ -381,8 +388,21 @@ func ExpandWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error
 	i8 := ctx.Int8Type()
 	ptrType := llvm.PointerType(i8, 0)
 	uintptrType := ctx.IntType(int(td.TypeSizeInBits(ptrType)))
-	tableType := table.GlobalValueType()
-	mask := uint64(tableType.ArrayLength() - 1)
+	var tableType llvm.Type
+	var mask uint64
+	if !exact {
+		tableType = table.GlobalValueType()
+		mask = uint64(tableType.ArrayLength() - 1)
+	}
+	one8, seven := llvm.ConstInt(i8, 1, false), llvm.ConstInt(uintptrType, 7, false)
+	// testBit branches from the end of the current block to slowBlock when bit number n&7 of the byte at
+	// addr is set, and to cont otherwise.
+	testBit := func(addr, n llvm.Value) llvm.Value {
+		bits := builder.CreateLoad(i8, addr, "wb.bits")
+		bit := builder.CreateTrunc(builder.CreateAnd(n, seven, ""), i8, "")
+		set := builder.CreateAnd(bits, builder.CreateShl(one8, bit, ""), "")
+		return builder.CreateICmp(llvm.IntNE, set, llvm.ConstInt(i8, 0, false), "wb.unlogged")
+	}
 
 	for _, c := range getUses(barrier) {
 		if c.IsACallInst().IsNil() || c.CalledValue() != barrier {
@@ -404,18 +424,34 @@ func ExpandWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error
 			continue
 		}
 		builder.SetInsertPointBefore(c)
-		word := builder.CreateLShr(builder.CreatePtrToInt(slot, uintptrType, ""), llvm.ConstInt(uintptrType, 3, false), "wb.word")
-		byteIndex := builder.CreateAnd(builder.CreateLShr(word, llvm.ConstInt(uintptrType, 3, false), ""), llvm.ConstInt(uintptrType, mask, false), "wb.byte")
-		addr := builder.CreateInBoundsGEP(tableType, table, []llvm.Value{llvm.ConstInt(uintptrType, 0, false), byteIndex}, "")
-		bits := builder.CreateLoad(i8, addr, "wb.bits")
-		bit := builder.CreateTrunc(builder.CreateAnd(word, llvm.ConstInt(uintptrType, 7, false), ""), i8, "")
-		set := builder.CreateAnd(bits, builder.CreateShl(llvm.ConstInt(i8, 1, false), bit, ""), "")
-		unlogged := builder.CreateICmp(llvm.IntNE, set, llvm.ConstInt(i8, 0, false), "wb.unlogged")
 		oldBlock := c.InstructionParent()
-		slowBlock := ctx.AddBasicBlock(oldBlock.Parent(), "wb.slow")
-		cont := llvmutil.SplitBasicBlock(builder, unlogged, slowBlock, "wb.cont")
-		builder.SetInsertPointAtEnd(oldBlock)
-		builder.CreateCondBr(unlogged, slowBlock, cont)
+		var slowBlock, cont llvm.BasicBlock
+		if exact {
+			// A range check first: only heap slots have a bit.
+			addr := builder.CreatePtrToInt(slot, uintptrType, "")
+			off := builder.CreateSub(addr, builder.CreateLoad(uintptrType, lxrStart, ""), "wb.off")
+			inHeap := builder.CreateICmp(llvm.IntULT, off, builder.CreateLoad(uintptrType, lxrSpan, ""), "wb.inheap")
+			heapBlock := ctx.AddBasicBlock(oldBlock.Parent(), "wb.heap")
+			cont = llvmutil.SplitBasicBlock(builder, inHeap, heapBlock, "wb.cont")
+			builder.SetInsertPointAtEnd(oldBlock)
+			builder.CreateCondBr(inHeap, heapBlock, cont)
+			builder.SetInsertPointAtEnd(heapBlock)
+			base := builder.CreateLoad(uintptrType, lxrTable, "")
+			byteAddr := builder.CreateAdd(base, builder.CreateLShr(off, llvm.ConstInt(uintptrType, 6, false), ""), "wb.byte")
+			word := builder.CreateLShr(off, llvm.ConstInt(uintptrType, 3, false), "wb.word")
+			unlogged := testBit(builder.CreateIntToPtr(byteAddr, ptrType, ""), word)
+			slowBlock = ctx.AddBasicBlock(oldBlock.Parent(), "wb.slow")
+			builder.CreateCondBr(unlogged, slowBlock, cont)
+		} else {
+			word := builder.CreateLShr(builder.CreatePtrToInt(slot, uintptrType, ""), llvm.ConstInt(uintptrType, 3, false), "wb.word")
+			byteIndex := builder.CreateAnd(builder.CreateLShr(word, llvm.ConstInt(uintptrType, 3, false), ""), llvm.ConstInt(uintptrType, mask, false), "wb.byte")
+			addr := builder.CreateInBoundsGEP(tableType, table, []llvm.Value{llvm.ConstInt(uintptrType, 0, false), byteIndex}, "")
+			unlogged := testBit(addr, word)
+			slowBlock = ctx.AddBasicBlock(oldBlock.Parent(), "wb.slow")
+			cont = llvmutil.SplitBasicBlock(builder, unlogged, slowBlock, "wb.cont")
+			builder.SetInsertPointAtEnd(oldBlock)
+			builder.CreateCondBr(unlogged, slowBlock, cont)
+		}
 		builder.SetInsertPointAtEnd(slowBlock)
 		// SplitBasicBlock replaces PHI nodes (a slot that is a loop variable) with new ones and deletes the old,
 		// so the slot must be read again from the call that was updated with them.
@@ -468,7 +504,9 @@ func keepWriteBarrierEntryPoints(mod llvm.Module, mode string, linkage llvm.Link
 			fn.SetLinkage(linkage)
 		}
 	}
-	if table := mod.NamedGlobal(unlogTableGlobal); !table.IsNil() {
-		table.SetLinkage(linkage)
+	for _, name := range []string{unlogTableGlobal, lxrStartGlobal, lxrSpanGlobal, lxrTableGlobal} {
+		if g := mod.NamedGlobal(name); !g.IsNil() {
+			g.SetLinkage(linkage)
+		}
 	}
 }

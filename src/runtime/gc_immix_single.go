@@ -12,3 +12,8 @@ func immixRegisterBoot() {
 	immixSingle.next = immixRegistry
 	immixRegistry = &immixSingle
 }
+
+func immixLogState() *immixThread { return &immixSingle }
+
+// With one thread of execution nothing can be inside the barrier while the collector runs.
+func immixAfterFlush() {}

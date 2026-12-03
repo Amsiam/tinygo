@@ -7,3 +7,5 @@ package runtime
 func lxrReserveMeta(heap uintptr) bool { return true }
 
 func lxrCommitMeta(n uintptr) {}
+
+func lxrClearLines(start, end uintptr) {}

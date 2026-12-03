@@ -1,4 +1,4 @@
-//go:build gc.barrier.check || gc.barrier.full
+//go:build (gc.barrier.check || gc.barrier.full) && !gc.lxr
 
 package runtime
 
@@ -6,6 +6,8 @@ import (
 	"runtime/volatile"
 	"unsafe"
 )
+
+// This file is the barrier of every collector but -gc=lxr, which has real unlog bits (gc_lxr_barrier.go).
 
 // Barrier of -gc-barrier=check and -gc-barrier=full (docs/kb/decisions/D-016). The compiler's pass first
 // calls gcWriteBarrier before every pointer store, like noop mode, and after TinyGo's heap-to-stack passes
@@ -20,22 +22,6 @@ import (
 // 1 MiB, indexed by the address bits 6 to 25 (hashed), so it costs the instructions of the real fast path
 // and some of its cache behaviour but not its memory footprint. Nothing here may store a pointer into the
 // heap.
-
-// gcWriteBarrier is only the marker that the pass inserts and later expands. It must not capture the slot
-// (see gc_barrier_noop.go), its volatile store keeps LLVM from deleting the calls before they are expanded,
-// and it must use its argument: LLVM removes an unused argument from the function and from every call, and
-// the expansion then has no slot to test (it did, with -gc=boehm). Comparing with nil uses it without
-// capturing it.
-var gcBarrierSink uint64
-
-//go:noinline
-func gcWriteBarrier(slot unsafe.Pointer) {
-	if slot == nil {
-		volatile.StoreUint64(&gcBarrierSink, 2)
-		return
-	}
-	volatile.StoreUint64(&gcBarrierSink, 1)
-}
 
 const gcBarrierTableBits = 20 // log2 of the size of gcBarrierUnlog in bytes
 
@@ -54,9 +40,6 @@ func gcBarrierSetUnlogged(addr unsafe.Pointer, size uintptr) {
 		volatile.StoreUint8(b, volatile.LoadUint8(b)|1<<(i&7))
 	}
 }
-
-// gcBarrierSlowCalls counts calls of the slow path (racy: for tests and micro-benchmarks only).
-var gcBarrierSlowCalls uint64
 
 // gcBarrierClear clears the bit of the word at slot and reports whether it was set.
 func gcBarrierClear(slot uintptr) bool {
@@ -77,6 +60,3 @@ func gcWriteBarrierBulk(dst unsafe.Pointer, size uintptr) {
 		}
 	}
 }
-
-// gcBarrierSlowCount returns the number of slow-path calls so far (for the tests of the barrier).
-func gcBarrierSlowCount() uint64 { return gcBarrierSlowCalls }

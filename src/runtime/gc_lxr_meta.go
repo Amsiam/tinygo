@@ -56,6 +56,7 @@ func lxrCommitMeta(n uintptr) {
 	lxrUnlog.ensure(n << (immixBlockShift - lxrBitShift))
 	lxrCounted.ensure(n << (immixBlockShift - lxrBitShift))
 	lxrYoung.ensure(n << (immixBlockShift - lxrYoungShift))
+	lxrPublishBarrier()
 }
 
 // ---- reference counts ---------------------------------------------------------------------------

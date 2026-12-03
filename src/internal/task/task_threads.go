@@ -269,6 +269,10 @@ func GCStopWorldAndScan() {
 		// NOTE: This does not need to be atomic.
 		gcState.Store(gcStateStopped)
 
+		// Anything the collector must hold before the other threads stop. It comes after activeTaskLock:
+		// a thread that holds that lock may still need it (the write barrier logs of -gc=lxr).
+		gcBeforeStop()
+
 		// Set the number of threads to wait for.
 		scanWaitGroup.reset(otherTasks(current))
 

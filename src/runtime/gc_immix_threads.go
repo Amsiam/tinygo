@@ -31,6 +31,23 @@ func immixLocal() *immixThread {
 	return immixNewThread(slot)
 }
 
+// immixLogState returns the state whose barrier log the calling thread uses. It never creates one and so
+// never takes gcLock: the barrier can run while the thread holds a lock that a collection needs (the
+// scheduler's list of threads, when a goroutine exits). A thread without a state of its own, new or
+// exiting, logs into immixBoot.
+func immixLogState() *immixThread {
+	if slot := task.GCLocal(); slot != nil && *slot != 0 {
+		return (*immixThread)(unsafe.Pointer(*slot))
+	}
+	return &immixBoot
+}
+
+//go:linkname immixBeforeStop internal/task.gcBeforeStop
+func immixBeforeStop() { lxrLockLogs() }
+
+// immixAfterFlush releases what immixBeforeStop took.
+func immixAfterFlush() { lxrUnlockLogs() }
+
 // immixThreadExit is called when a thread's task leaves the active list.
 //
 //go:linkname immixThreadExit internal/task.gcThreadExit

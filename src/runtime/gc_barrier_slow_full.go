@@ -1,4 +1,4 @@
-//go:build gc.barrier.full
+//go:build gc.barrier.full && !gc.lxr
 
 package runtime
 

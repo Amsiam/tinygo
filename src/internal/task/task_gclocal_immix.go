@@ -18,3 +18,7 @@ func (t *Task) GCLocalSlot() *uintptr { return &t.gcData.local }
 // gcThreadExit is called when a task is removed from the active list. Implemented by the runtime
 // (gc_immix_threads.go); it returns the thread's allocator state to the collector.
 func gcThreadExit(t *Task)
+
+// gcBeforeStop is called by GCStopWorldAndScan with activeTaskLock held, before any thread is stopped.
+// Implemented by the runtime (gc_immix_threads.go).
+func gcBeforeStop()

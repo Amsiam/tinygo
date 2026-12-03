@@ -27,3 +27,8 @@ func lxrTestYoung(p unsafe.Pointer) *uint8 { return lxrLineYoung(uintptr(p)) }
 func lxrTestClearLines(p unsafe.Pointer, n uintptr) {
 	lxrClearLines(uintptr(p), uintptr(p)+n)
 }
+
+func lxrTestCountedSet(p unsafe.Pointer) { lxrBitSet(&lxrCounted, uintptr(p)) }
+
+// lxrTestThreadBytes is the memory used for thread states.
+func lxrTestThreadBytes() uintptr { return immixThreadTop }

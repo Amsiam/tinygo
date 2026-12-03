@@ -77,6 +77,8 @@ type immixBlock struct {
 
 // Per-thread allocation state. Lives outside the garbage-collected heap.
 type immixThread struct {
+	log lxrThreadLog // -gc=lxr -gc-barrier=full only, empty otherwise; first, so that it adds no padding
+
 	cursor, limit, holeStart      uintptr // small objects: [holeStart, limit) is the hole, cursor the next free byte
 	ovfCursor, ovfLimit, ovfStart uintptr // medium objects: the same for the overflow block
 	bytes, count                  uint64  // objects allocated by this thread (for MemStats)
@@ -346,6 +348,7 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 // immixClearRange prepares recycled memory for allocation: first the start bits (so that no stale
 // object is visible), then the memory itself. Both ranges are line aligned.
 func immixClearRange(start, end uintptr) {
+	lxrClearLines(start, end) // whatever the previous tenants logged or counted is gone
 	memzero(unsafe.Pointer(immixStarts.base+(start-immixBase)>>(immixGranuleShift+2)), (end-start)>>(immixGranuleShift+2))
 	memzero(unsafe.Pointer(start), end-start)
 }
@@ -509,6 +512,7 @@ func immixAllocLarge(th *immixThread, total, lay, size uintptr) unsafe.Pointer {
 	*(*uintptr)(unsafe.Pointer(addr + 8)) = 0
 	gcLock.Unlock()
 	if dirty {
+		lxrClearLines(addr, addr+n<<immixBlockShift)
 		memzero(unsafe.Pointer(addr+16), size)
 	}
 	*(*uintptr)(unsafe.Pointer(addr + 8)) = size
@@ -564,6 +568,8 @@ func immixCollect() {
 	immixLiveBytes, immixLiveObjects = 0, 0
 
 	gcMarkReachable() // stops the other threads and marks everything the roots reach
+	lxrFlushLogs()
+	immixAfterFlush()
 	immixPinThreadRegions()
 	immixDrain()
 	immixVerify()
