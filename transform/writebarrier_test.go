@@ -10,7 +10,7 @@ import (
 func TestInsertWriteBarriers(t *testing.T) {
 	t.Parallel()
 	testTransform(t, "testdata/writebarrier", func(mod llvm.Module) {
-		if _, err := transform.InsertWriteBarriers(mod, "noop", true); err != nil {
+		if _, err := transform.InsertWriteBarriers(mod, "noop", true, false); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -20,7 +20,7 @@ func TestInsertWriteBarriers(t *testing.T) {
 func TestInsertWriteBarriersInit(t *testing.T) {
 	t.Parallel()
 	testTransform(t, "testdata/writebarrier-init", func(mod llvm.Module) {
-		if _, err := transform.InsertWriteBarriers(mod, "noop", false); err != nil {
+		if _, err := transform.InsertWriteBarriers(mod, "noop", false, false); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -30,7 +30,7 @@ func TestInsertWriteBarriersInit(t *testing.T) {
 func TestInsertWriteBarriersCheck(t *testing.T) {
 	t.Parallel()
 	testTransform(t, "testdata/writebarrier-check", func(mod llvm.Module) {
-		if _, err := transform.InsertWriteBarriers(mod, "check", false); err != nil {
+		if _, err := transform.InsertWriteBarriers(mod, "check", false, false); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := transform.ExpandWriteBarriers(mod, "check", false); err != nil {
@@ -61,10 +61,10 @@ func TestExpandWriteBarrierWindows(t *testing.T) {
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 		t.Fatalf("invalid IR after expansion: %v", err)
 	}
-	// adjacent 1, split 1, aggregate 2 (both words of the interface); call, alias and atomic keep the plain
-	// fast path
-	if stats.Windows != 4 || stats.Unwindowed != 3 {
-		t.Errorf("windows %d, without %d; want 4 and 3", stats.Windows, stats.Unwindowed)
+	// adjacent 1, split 1, aggregate 2 (both words of the interface), atomic store, swap and cas 1 each
+	// (T-068); call and alias keep the plain fast path
+	if stats.Windows != 7 || stats.Unwindowed != 2 {
+		t.Errorf("windows %d, without %d; want 7 and 2", stats.Windows, stats.Unwindowed)
 	}
 	asm := 0
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
@@ -79,8 +79,8 @@ func TestExpandWriteBarrierWindows(t *testing.T) {
 			}
 		}
 	}
-	if asm != 4 {
-		t.Errorf("%d window blocks in the module, want 4", asm)
+	if asm != 7 {
+		t.Errorf("%d window blocks in the module, want 7", asm)
 	}
 }
 
@@ -98,7 +98,7 @@ func TestWriteBarrierStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer mod.Dispose()
-	stats, err := transform.InsertWriteBarriers(mod, "noop", true)
+	stats, err := transform.InsertWriteBarriers(mod, "noop", true, false)
 	if err != nil {
 		t.Fatal(err)
 	}

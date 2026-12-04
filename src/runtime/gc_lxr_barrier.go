@@ -27,6 +27,9 @@ func lxrPublishBarrier() {
 //
 //go:noinline
 func gcWriteBarrierBulk(dst unsafe.Pointer, size uintptr) {
+	// On threads the copy that follows is a bulk range until gcWriteBarrierBulkEnd: a collection keeps
+	// the epoch of its slots open meanwhile (design L2-threads-windows s9). Published before any bit is cleared.
+	lxrBulkBegin(uintptr(dst)&^7, uintptr(dst)+size)
 	for a, end := uintptr(dst)&^7, uintptr(dst)+size; a < end; a += 8 {
 		if a-lxrFastStart < lxrFastSpan && lxrBitGet(&lxrUnlog, a) {
 			gcWriteBarrierSlow(unsafe.Pointer(a))

@@ -58,15 +58,38 @@ void tinygo_task_gc_pause(int sig);
 extern uintptr_t __start_lxr_windows[] __attribute__((weak));
 extern uintptr_t __stop_lxr_windows[] __attribute__((weak));
 static int lxr_no_rewind; // TINYGO_LXR_NO_REWIND=1: the planted bug of the T-060 stress test
+int tinygo_lxr_no_ranges;  // TINYGO_LXR_NO_RANGES=1: collections ignore bulk ranges (planted bug, T-068)
+
+static int lxr_window_cmp(const void *a, const void *b) {
+    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+// Sorted by start once, before a second thread exists (the section is writable); windows never overlap.
+static void lxr_windows_sort(void) {
+    if (__start_lxr_windows != NULL && __stop_lxr_windows > __start_lxr_windows) {
+        qsort(__start_lxr_windows, (__stop_lxr_windows - __start_lxr_windows) / 2, 2 * sizeof(uintptr_t), lxr_window_cmp);
+    }
+}
 
 static void tinygo_task_gc_pause_info(int sig, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     uintptr_t pc = uc->uc_mcontext.gregs[REG_RIP];
-    if (!lxr_no_rewind) {
-        for (uintptr_t *w = __start_lxr_windows; w < __stop_lxr_windows; w += 2) {
+    if (!lxr_no_rewind && __start_lxr_windows != NULL) {
+        // the last window that starts before pc
+        size_t lo = 0, hi = (__stop_lxr_windows - __start_lxr_windows) / 2;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (__start_lxr_windows[2 * mid] < pc) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo > 0) {
+            uintptr_t *w = &__start_lxr_windows[2 * (lo - 1)];
             if (pc > w[0] && pc < w[1]) {
                 uc->uc_mcontext.gregs[REG_RIP] = w[0];
-                break;
             }
         }
     }
@@ -89,6 +112,9 @@ void tinygo_task_init(void *mainTask, pthread_t *thread, int *numCPU, void *cont
 #if defined(__linux__) && defined(__x86_64__)
     const char *nr = getenv("TINYGO_LXR_NO_REWIND");
     lxr_no_rewind = nr != NULL && nr[0] == '1';
+    const char *ng = getenv("TINYGO_LXR_NO_RANGES");
+    tinygo_lxr_no_ranges = ng != NULL && ng[0] == '1';
+    lxr_windows_sort();
     act.sa_sigaction = tinygo_task_gc_pause_info;
     act.sa_flags = SA_RESTART | SA_SIGINFO;
 #else

@@ -22,6 +22,9 @@ func sliceAppend(srcBuf, elemsBuf unsafe.Pointer, srcLen, srcCap, elemsLen, elem
 			barrierBulk(unsafe.Add(srcBuf, srcLen*elemSize), elemsLen*elemSize, layout)
 		}
 		memmove(unsafe.Add(srcBuf, srcLen*elemSize), elemsBuf, elemsLen*elemSize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 	}
 
 	return srcBuf, newLen, srcCap

@@ -105,20 +105,28 @@ func lxrFlushLogs() {
 		lxrWatchCheck()
 	}
 	for th := immixRegistry; th != nil; th = th.next {
-		for p := th.log.full; p != 0; {
+		p := th.log.full
+		th.log.full = 0
+		for p != 0 {
 			c := (*lxrChunk)(unsafe.Pointer(p))
 			for i := uintptr(0); i < c.n; i++ {
 				e := c.entries[i]
+				if lxrBulkCovers(e.slot &^ 1) {
+					// A bulk copy into this slot may still store after this collection, without a log
+					// entry: the epoch of the slot stays open, with its bit clear, until the copy has ended
+					// (design L2-threads-windows s9). lxrPush takes free chunks only, never c.
+					lxrPush(&th.log, e.slot, e.old)
+					continue
+				}
 				lxrCaptureEntry(e)
 				lxrApplyEntry(e)
+				lxrEntriesFlushed++
 			}
-			lxrEntriesFlushed += uint64(c.n)
 			next := c.next
 			c.next = th.log.free
 			th.log.free = p
 			p = next
 		}
-		th.log.full = 0
 	}
 }
 
@@ -165,6 +173,9 @@ func lxrTestWatchResult() (checks, lost uintptr) { return lxrWatchChecks, lxrWat
 
 func lxrWatchRecord() {
 	for i := uintptr(0); i < lxrWatchN; i++ {
+		if lxrBulkCovers(lxrWatchSlots + i*8) {
+			continue // its epoch stays open: the value it began with still stands (lxrFlushLogs)
+		}
 		*(*uintptr)(unsafe.Pointer(lxrWatchSeen + i*8)) = *(*uintptr)(unsafe.Pointer(lxrWatchSlots + i*8))
 	}
 }

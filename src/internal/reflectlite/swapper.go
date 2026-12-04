@@ -25,7 +25,9 @@ func Swapper(slice interface{}) func(i, j int) {
 	size := typ.Size()
 
 	header := (*sliceHeader)(v.value)
-	tmp := unsafe.Pointer(&make([]byte, size)[0])
+	// Between the second and third copy tmp holds the only reference to what was in val1: it must be
+	// scanned for pointers, so it is a slice of pointer words, not of bytes (T-068 review finding 5).
+	tmp := unsafe.Pointer(&make([]unsafe.Pointer, (size+unsafe.Sizeof(uintptr(0))-1)/unsafe.Sizeof(uintptr(0)))[0])
 
 	return func(i, j int) {
 		if uint(i) >= uint(header.len) || uint(j) >= uint(header.len) {
@@ -39,8 +41,14 @@ func Swapper(slice interface{}) func(i, j int) {
 		}
 		memcpy(val1, val2, size)
 		if barrierEnabled {
+			barrierBulkEnd()
+		}
+		if barrierEnabled {
 			barrierBulkSized(val2, size)
 		}
 		memcpy(val2, tmp, size)
+		if barrierEnabled {
+			barrierBulkEnd()
+		}
 	}
 }

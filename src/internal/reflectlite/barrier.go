@@ -16,3 +16,8 @@ func barrierBulkSized(dst unsafe.Pointer, size uintptr) {
 		gcWriteBarrierBulk(dst, size)
 	}
 }
+
+//go:linkname gcWriteBarrierBulkEnd runtime.gcWriteBarrierBulkEnd
+func gcWriteBarrierBulkEnd()
+
+func barrierBulkEnd() { gcWriteBarrierBulkEnd() }

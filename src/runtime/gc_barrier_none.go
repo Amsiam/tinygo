@@ -11,3 +11,5 @@ const gcBarrierEnabled = false
 func barrierBulk(dst unsafe.Pointer, size uintptr, layout unsafe.Pointer) {}
 
 func barrierBulkSized(dst unsafe.Pointer, size uintptr) {}
+
+func barrierBulkEnd() {}

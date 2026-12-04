@@ -872,6 +872,9 @@ func (v Value) Clear() {
 			barrierBulkSized(hdr.data, elemSize*hdr.len)
 		}
 		memzero(hdr.data, elemSize*hdr.len)
+		if barrierEnabled {
+			barrierBulkEnd()
+		}
 	default:
 		panic(&ValueError{Method: "Clear", Kind: v.Kind()})
 	}
@@ -1116,9 +1119,7 @@ func (v Value) MapKeys() []Value {
 	e := New(v.typecode.Elem())
 
 	for {
-		if barrierEnabled { // e is reused: hashmapNext overwrites the last element
-			barrierBulkSized(e.value, v.typecode.Elem().Size())
-		}
+		// e is reused: hashmapNext overwrites the last element, with its own barrier on that copy
 		if !hashmapNext(v.pointer(), it, k.value, e.value) {
 			break
 		}
@@ -1315,12 +1316,7 @@ func (it *MapIter) Next() bool {
 	it.val = New(it.m.typecode.Elem())
 
 	it.started = true
-	if barrierEnabled { // the iterator reuses its key and value
-		barrierBulkSized(it.key.value, it.m.typecode.Key().Size())
-	}
-	if barrierEnabled {
-		barrierBulkSized(it.val.value, it.m.typecode.Elem().Size())
-	}
+	// the iterator reuses its key and value: hashmapNext puts its own barriers on the copies into them
 	it.valid = hashmapNext(it.m.pointer(), it.it, it.key.value, it.val.value)
 	return it.valid
 }
@@ -1373,11 +1369,17 @@ func (v Value) Set(x Value) {
 			}
 		}
 		storeValue(v.value, size, uintptr(x.value))
+		if barrierEnabled {
+			barrierBulkEnd()
+		}
 	} else {
 		if barrierEnabled {
 			barrierBulkSized(v.value, size)
 		}
 		memcpy(v.value, x.value, size)
+		if barrierEnabled {
+			barrierBulkEnd()
+		}
 	}
 }
 
@@ -1389,6 +1391,9 @@ func (v Value) SetZero() {
 		barrierBulkSized(v.value, size)
 	}
 	memzero(v.value, size)
+	if barrierEnabled {
+		barrierBulkEnd()
+	}
 }
 
 func (v Value) SetBool(x bool) {
@@ -2050,6 +2055,9 @@ func Copy(dst, src Value) int {
 		barrierBulkSized(dstbuf, minLen*elemSize)
 	}
 	memmove(dstbuf, srcbuf, minLen*elemSize)
+	if barrierEnabled {
+		barrierBulkEnd()
+	}
 	return int(minLen)
 }
 

@@ -196,6 +196,9 @@ func (ch *channel) bufferPush(value unsafe.Pointer) {
 		barrierBulkSized(elemAddr, ch.elementSize)
 	}
 	memcpy(elemAddr, value, ch.elementSize)
+	if gcBarrierEnabled {
+		barrierBulkEnd()
+	}
 }
 
 // Pop a value from the channel buffer and store it in the 'value' pointer, for
@@ -214,12 +217,18 @@ func (ch *channel) bufferPop(value unsafe.Pointer) {
 		barrierBulkSized(value, ch.elementSize)
 	}
 	memcpy(value, elemAddr, ch.elementSize)
+	if gcBarrierEnabled {
+		barrierBulkEnd()
+	}
 
 	// Zero the value to allow the GC to collect it.
 	if gcBarrierEnabled {
 		barrierBulkSized(elemAddr, ch.elementSize)
 	}
 	memzero(elemAddr, ch.elementSize)
+	if gcBarrierEnabled {
+		barrierBulkEnd()
+	}
 }
 
 // Try to proceed with this send operation without blocking, and return whether
@@ -246,6 +255,9 @@ func (ch *channel) trySend(value unsafe.Pointer) (sent bool, wake *task.Task) {
 				barrierBulkSized(receiver.task.Ptr, ch.elementSize)
 			}
 			memcpy(receiver.task.Ptr, value, ch.elementSize)
+			if gcBarrierEnabled {
+				barrierBulkEnd()
+			}
 			return true, receiver.task
 		}
 	}
@@ -333,6 +345,9 @@ func (ch *channel) tryRecv(value unsafe.Pointer) (received, ok bool, wake *task.
 			barrierBulkSized(value, ch.elementSize)
 		}
 		memzero(value, ch.elementSize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 		return true, false, nil
 	}
 
@@ -343,6 +358,9 @@ func (ch *channel) tryRecv(value unsafe.Pointer) (received, ok bool, wake *task.
 			barrierBulkSized(value, ch.elementSize)
 		}
 		memcpy(value, sender.value, ch.elementSize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 		return true, true, sender.task
 	}
 
@@ -473,6 +491,9 @@ func chanClose(ch *channel) {
 			barrierBulkSized(receiver.task.Ptr, ch.elementSize)
 		}
 		memzero(receiver.task.Ptr, ch.elementSize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 
 		receiver.next = nil
 		if wakeTail == nil {

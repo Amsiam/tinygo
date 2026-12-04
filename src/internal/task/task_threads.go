@@ -32,6 +32,10 @@ type state struct {
 
 	// Semaphore to pause/resume the thread atomically.
 	pauseSem Semaphore
+
+	// The heap range a bulk copy of -gc=lxr is writing, from its barrier until the copy is done (end 0:
+	// none). See GCBulkBegin.
+	bulkStart, bulkEnd atomic.Uintptr
 }
 
 // Goroutine counter, starting at 0 for the main goroutine.
@@ -387,4 +391,42 @@ func sched_yield() int32
 
 func NumCPU() int {
 	return int(numCPU)
+}
+
+// GCBulkBegin records that the current thread is about to log and then copy into [start, end), which a
+// collection must not end the epoch of until GCBulkEnd (design L2-threads-windows s9, T-068). One range per
+// thread: the runtime's helpers begin, copy and end with nothing in between. The end is stored last, so a
+// thread stopped halfway shows no range (it has logged nothing for it yet).
+//
+//go:noinline
+func GCBulkBegin(start, end uintptr) {
+	s := &Current().state
+	if s.bulkEnd.Load() != 0 {
+		runtimeFatal("lxr: a bulk copy began inside another (a missing end)")
+	}
+	s.bulkStart.Store(start)
+	s.bulkEnd.Store(end)
+}
+
+// GCBulkEnd ends the current thread's range, after the copy's last store.
+//
+//go:noinline
+func GCBulkEnd() {
+	Current().state.bulkEnd.Store(0)
+}
+
+//go:extern tinygo_lxr_no_ranges
+var lxrNoRanges int32
+
+// GCBulkCovers reports whether addr is in a thread's bulk range. Only while the world is stopped.
+func GCBulkCovers(addr uintptr) bool {
+	if lxrNoRanges != 0 {
+		return false
+	}
+	for t := activeTasks; t != nil; t = t.state.QueueNext {
+		if end := t.state.bulkEnd.Load(); end != 0 && addr >= t.state.bulkStart.Load() && addr < end {
+			return true
+		}
+	}
+	return false
 }

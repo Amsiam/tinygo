@@ -29,7 +29,9 @@ const (
 	writeBarrierFunc     = "runtime.gcWriteBarrier"
 	writeBarrierBulkFunc = "runtime.gcWriteBarrierBulk"
 	writeBarrierSlowFunc = "runtime.gcWriteBarrierSlow" // slow path of check and full
-	unlogTableGlobal     = "runtime.gcBarrierUnlog"     // stand-in table of unlogged bits, one bit per 8-byte word
+	// end of a bulk copy that a bulk barrier began (-gc=lxr on threads)
+	writeBarrierBulkEndFunc = "runtime.gcWriteBarrierBulkEnd"
+	unlogTableGlobal        = "runtime.gcBarrierUnlog" // stand-in table of unlogged bits, one bit per 8-byte word
 
 	// -gc=lxr has real unlog bits: one per word of the heap, found with these three runtime variables.
 	lxrStartGlobal = "runtime.lxrFastStart" // first byte of the heap
@@ -89,12 +91,18 @@ const (
 // -gc-barrier and must not be "none" (the caller does not run the pass then, which keeps the output
 // identical to a build without the option). skipInit leaves initialising stores without a barrier. It
 // returns what it found.
-func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarrierStats, error) {
+func InsertWriteBarriers(mod llvm.Module, mode string, skipInit, bulkEnd bool) (WriteBarrierStats, error) {
 	var stats WriteBarrierStats
 	bulk := mod.NamedFunction(writeBarrierBulkFunc)
 	barrier := mod.NamedFunction(writeBarrierFunc)
 	if bulk.IsNil() || barrier.IsNil() {
 		return stats, fmt.Errorf("-gc-barrier=%s needs %s and %s in the runtime (build tag gc.barrier.%s)", mode, writeBarrierFunc, writeBarrierBulkFunc, mode)
+	}
+	// With bulkEnd (-gc=lxr on threads, T-068) every bulk barrier's copy is followed by a call that ends the
+	// bulk range the barrier began (design L2-threads-windows s9).
+	end := mod.NamedFunction(writeBarrierBulkEndFunc)
+	if bulkEnd && end.IsNil() {
+		return stats, fmt.Errorf("-gc-barrier=%s on threads needs %s in the runtime", mode, writeBarrierBulkEndFunc)
 	}
 	ctx := mod.Context()
 	td := llvm.NewTargetData(mod.DataLayout())
@@ -128,6 +136,22 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarr
 		return builder.CreateInBoundsGEP(i8, dest, []llvm.Value{llvm.ConstInt(ctx.Int64Type(), off, false)}, "")
 	}
 
+	// endAfter puts the end of a bulk range right after inst, the copy that the bulk barrier came before.
+	endAfter := func(inst llvm.Value) {
+		if !bulkEnd {
+			return
+		}
+		args := []llvm.Value{}
+		for len(args) < end.ParamsCount() {
+			args = append(args, llvm.Undef(ptrType))
+		}
+		builder.SetInsertPointBefore(llvm.NextInstruction(inst))
+		c := builder.CreateCall(end.GlobalValueType(), end, args, "")
+		c.SetInstructionCallConv(end.FunctionCallConv())
+		if loc := inst.InstructionDebugLoc(); loc.C != nil {
+			c.InstructionSetDebugLoc(loc)
+		}
+	}
 	// emitSlot puts the barrier call for the word at slot before inst. In check and full mode
 	// ExpandWriteBarriers turns the call into the inline fast path later.
 	emitSlot := func(inst, slot llvm.Value) { call(barrier, inst, slot) }
@@ -174,6 +198,7 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarr
 					if !pointerOffsets(td, val.Type(), 0, &offsets) {
 						// A long array of pointers: one bulk call for the whole store.
 						call(bulk, inst, dest, llvm.ConstInt(uintptrType, td.TypeAllocSize(val.Type()), false))
+						endAfter(inst)
 						stats.Stores++
 						stats.StoreSlots++
 						continue
@@ -223,6 +248,7 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit bool) (WriteBarr
 							continue // memory that needs no barrier; skipped like the stores
 						}
 						call(bulk, inst, inst.Operand(0), inst.Operand(2))
+						endAfter(inst)
 						stats.Bulk++
 					case name == "runtime.memcpy" || name == "runtime.memmove" || name == "runtime.memzero":
 						stats.RuntimeBulk++
@@ -491,6 +517,82 @@ func ExpandWriteBarriers(mod llvm.Module, mode string, windows bool) (WriteBarri
 		st.EraseFromParentAsInstruction()
 		return ptrs
 	}
+	// expandAtomicWindow does for an atomic store, atomicrmw xchg or cmpxchg of a pointer what expandWindow
+	// does for a plain store (design L2-threads-windows s9): outside the heap the instruction runs as it is;
+	// in the heap one asm block tests the bit and, if it is clear, does the operation (xchg, lock cmpxchg),
+	// else reports that it skipped. Each register the block writes before its last instruction is written
+	// again from its start, so the stop handler can rewind it like the plain window.
+	ptrTy := ptrType
+	xchgType := llvm.FunctionType(ctx.StructType([]llvm.Type{i32, ptrTy}, false), []llvm.Type{ptrType, i8, ptrType, ptrTy}, false)
+	xchgAsm := llvm.InlineAsm(xchgType,
+		"1: testb $3, ($2)\n\tjnz 2f\n\txchgq $1, ($4)\n2:\n\t.pushsection lxr_windows,\"awR\"\n\t.quad 1b, 2b\n\t.popsection",
+		"={@ccnz},=r,r,r,r,1,~{memory},~{dirflag},~{fpsr},~{flags}", true, false, llvm.InlineAsmDialectATT, false)
+	casType := llvm.FunctionType(ctx.StructType([]llvm.Type{i32, i32, ptrTy}, false), []llvm.Type{ptrType, i8, ptrType, ptrTy, ptrTy}, false)
+	casAsm := llvm.InlineAsm(casType,
+		"1: movl $$1, ${0:k}\n\ttestb $4, ($3)\n\tjnz 2f\n\tmovl $$0, ${0:k}\n\tlock cmpxchgq $6, ($5)\n2:\n\t.pushsection lxr_windows,\"awR\"\n\t.quad 1b, 2b\n\t.popsection",
+		"=&r,={@ccz},={ax},r,r,r,r,2,~{memory},~{dirflag},~{fpsr},~{flags}", true, false, llvm.InlineAsmDialectATT, false)
+	expandAtomicWindow := func(inst llvm.Value) {
+		fn := inst.InstructionParent().Parent()
+		oldBlock := inst.InstructionParent()
+		op := inst.InstructionOpcode()
+		slotOperand := 0
+		if op == llvm.Store {
+			slotOperand = 1
+		}
+		builder.SetInsertPointBefore(inst)
+		addr := builder.CreatePtrToInt(inst.Operand(slotOperand), uintptrType, "")
+		off := builder.CreateSub(addr, builder.CreateLoad(uintptrType, lxrStart, ""), "wb.off")
+		inHeap := builder.CreateICmp(llvm.IntULT, off, builder.CreateLoad(uintptrType, lxrSpan, ""), "wb.inheap")
+		heapBlock := ctx.AddBasicBlock(fn, "wb.heap")
+		plainBlock := ctx.AddBasicBlock(fn, "wb.plain")
+		loopBlock := ctx.AddBasicBlock(fn, "wb.window")
+		slowBlock := ctx.AddBasicBlock(fn, "wb.slow")
+		cont := llvmutil.SplitBasicBlock(builder, inHeap, heapBlock, "wb.cont")
+		builder.SetInsertPointAtEnd(oldBlock)
+		builder.CreateCondBr(inHeap, heapBlock, plainBlock)
+		slot := inst.Operand(slotOperand)
+		// outside the heap: the instruction itself
+		inst.RemoveFromParentAsInstruction()
+		builder.SetInsertPointAtEnd(plainBlock)
+		builder.Insert(inst)
+		builder.CreateBr(cont)
+		builder.SetInsertPointAtEnd(heapBlock)
+		base := builder.CreateLoad(uintptrType, lxrTable, "")
+		byteAddr := builder.CreateIntToPtr(builder.CreateAdd(base, builder.CreateLShr(off, llvm.ConstInt(uintptrType, 6, false), ""), "wb.byte"), ptrType, "")
+		bit := builder.CreateTrunc(builder.CreateAnd(builder.CreateLShr(off, llvm.ConstInt(uintptrType, 3, false), ""), seven, ""), i8, "")
+		mask := builder.CreateShl(one8, bit, "wb.mask")
+		builder.CreateBr(loopBlock)
+		builder.SetInsertPointAtEnd(loopBlock)
+		var call, result llvm.Value
+		if op == opAtomicCmpXchg {
+			call = builder.CreateCall(casType, casAsm, []llvm.Value{byteAddr, mask, slot, inst.Operand(2), inst.Operand(1)}, "wb.cas")
+			old := builder.CreateExtractValue(call, 2, "")
+			ok := builder.CreateICmp(llvm.IntNE, builder.CreateExtractValue(call, 1, ""), llvm.ConstInt(i32, 0, false), "")
+			result = builder.CreateInsertValue(builder.CreateInsertValue(llvm.Undef(inst.Type()), old, 0, ""), ok, 1, "")
+		} else {
+			val := inst.Operand(1)
+			if op == llvm.Store {
+				val = inst.Operand(0)
+			}
+			call = builder.CreateCall(xchgType, xchgAsm, []llvm.Value{byteAddr, mask, slot, val}, "wb.xchg")
+			result = builder.CreateExtractValue(call, 1, "")
+		}
+		setLoc(call, inst)
+		skipped := builder.CreateICmp(llvm.IntNE, builder.CreateExtractValue(call, 0, ""), llvm.ConstInt(i32, 0, false), "")
+		builder.CreateCondBr(skipped, slowBlock, cont)
+		builder.SetInsertPointAtEnd(slowBlock)
+		sc := builder.CreateCall(slow.GlobalValueType(), slow, []llvm.Value{slot, llvm.Undef(ptrType)}, "")
+		sc.SetInstructionCallConv(slow.FunctionCallConv())
+		setLoc(sc, inst)
+		builder.CreateBr(loopBlock)
+		if op != llvm.Store {
+			// the result: the instruction's own outside the heap, the block's inside
+			builder.SetInsertPointBefore(cont.FirstInstruction())
+			phi := builder.CreatePHI(inst.Type(), "wb.result")
+			inst.ReplaceAllUsesWith(phi)
+			phi.AddIncoming([]llvm.Value{inst, result}, []llvm.BasicBlock{plainBlock, loopBlock})
+		}
+	}
 	// testBit branches from the end of the current block to slowBlock when bit number n&7 of the byte at
 	// addr is set, and to cont otherwise.
 	testBit := func(addr, n llvm.Value) llvm.Value {
@@ -503,7 +605,7 @@ func ExpandWriteBarriers(mod llvm.Module, mode string, windows bool) (WriteBarri
 	if exact && windows {
 		// Find the store each heap barrier stands for, give every pointer it stores a window and drop the
 		// barrier call; barriers whose store is not found keep the plain fast path below (counted).
-		var scalars, aggregates []llvm.Value
+		var scalars, aggregates, atomics []llvm.Value
 		seen := map[llvm.Value]bool{}
 		for _, c := range getUses(barrier) {
 			if c.IsACallInst().IsNil() || c.CalledValue() != barrier || c.OperandsCount() < 3 {
@@ -524,10 +626,13 @@ func ExpandWriteBarriers(mod llvm.Module, mode string, windows bool) (WriteBarri
 			}
 			if !seen[st] {
 				seen[st] = true
-				if aggregate {
+				switch {
+				case aggregate:
 					aggregates = append(aggregates, st)
-				} else {
+				case st.InstructionOpcode() == llvm.Store && st.Ordering() == llvm.AtomicOrderingNotAtomic:
 					scalars = append(scalars, st)
+				default:
+					atomics = append(atomics, st)
 				}
 			}
 			c.EraseFromParentAsInstruction()
@@ -537,6 +642,11 @@ func ExpandWriteBarriers(mod llvm.Module, mode string, windows bool) (WriteBarri
 		}
 		for _, st := range scalars {
 			expandWindow(st)
+			stats.Windows++
+			stats.Stores++
+		}
+		for _, inst := range atomics {
+			expandAtomicWindow(inst)
 			stats.Windows++
 			stats.Stores++
 		}
@@ -562,6 +672,10 @@ func ExpandWriteBarriers(mod llvm.Module, mode string, windows bool) (WriteBarri
 			continue
 		}
 		if exact && windows {
+			if a := nextAtomic(c); !a.IsNil() {
+				// An atomic keeps no plain fast path on threads: it would be stopped between test and write.
+				return stats, fmt.Errorf("-gc-barrier=%s: no restartable window for the atomic in %s: %s", mode, c.InstructionParent().Parent().Name(), strings.TrimSpace(a.String()))
+			}
 			stats.Unwindowed++
 		}
 		builder.SetInsertPointBefore(c)
@@ -620,8 +734,26 @@ func ExpandWriteBarriers(mod llvm.Module, mode string, windows bool) (WriteBarri
 // store it cannot tell apart from slot, or the end of the block stops the search.
 func barrierStore(td llvm.TargetData, c, slot llvm.Value) (st llvm.Value, aggregate bool) {
 	sBase, sOff, sOK := constOffset(td, slot)
+	same := func(p llvm.Value) bool {
+		if p == slot {
+			return true
+		}
+		b, o, ok := constOffset(td, p)
+		return sOK && ok && b == sBase && o == sOff
+	}
 	for inst := llvm.NextInstruction(c); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
 		switch inst.InstructionOpcode() {
+		case opAtomicRMW:
+			// an exchange of a pointer: its own barrier (InsertWriteBarriers)
+			if same(inst.Operand(0)) && inst.Operand(1).Type().TypeKind() == llvm.PointerTypeKind && strings.Contains(inst.String(), "atomicrmw xchg") {
+				return inst, false
+			}
+			return llvm.Value{}, false
+		case opAtomicCmpXchg:
+			if same(inst.Operand(0)) && inst.Operand(2).Type().TypeKind() == llvm.PointerTypeKind {
+				return inst, false
+			}
+			return llvm.Value{}, false
 		case llvm.GetElementPtr, llvm.ExtractValue, llvm.InsertValue, llvm.BitCast, llvm.PtrToInt, llvm.IntToPtr,
 			llvm.Trunc, llvm.ZExt, llvm.SExt, llvm.Add, llvm.Sub, llvm.Mul, llvm.And, llvm.Or, llvm.Xor, llvm.Shl,
 			llvm.LShr, llvm.AShr, llvm.ICmp, llvm.Select:
@@ -637,7 +769,13 @@ func barrierStore(td llvm.TargetData, c, slot llvm.Value) (st llvm.Value, aggreg
 			}
 			return llvm.Value{}, false
 		case llvm.Store:
-			if inst.IsVolatile() || inst.Ordering() != llvm.AtomicOrderingNotAtomic {
+			if inst.IsVolatile() {
+				return llvm.Value{}, false
+			}
+			if inst.Ordering() != llvm.AtomicOrderingNotAtomic {
+				if same(inst.Operand(1)) && inst.Operand(0).Type().TypeKind() == llvm.PointerTypeKind {
+					return inst, false // an atomic store of a pointer into the slot
+				}
 				return llvm.Value{}, false
 			}
 			val, dest := inst.Operand(0), inst.Operand(1)
@@ -756,4 +894,23 @@ func keepWriteBarrierEntryPoints(mod llvm.Module, mode string, linkage llvm.Link
 			g.SetLinkage(linkage)
 		}
 	}
+}
+
+// nextAtomic returns the first instruction after barrier call c in its block that writes memory, if it is
+// an atomic store, exchange or compare-and-swap; nil otherwise.
+func nextAtomic(c llvm.Value) llvm.Value {
+	for inst := llvm.NextInstruction(c); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+		switch inst.InstructionOpcode() {
+		case opAtomicRMW, opAtomicCmpXchg:
+			return inst
+		case llvm.Store:
+			if inst.Ordering() != llvm.AtomicOrderingNotAtomic {
+				return inst
+			}
+			return llvm.Value{}
+		case llvm.Call, llvm.Br, llvm.Ret, llvm.Switch, llvm.Unreachable:
+			return llvm.Value{}
+		}
+	}
+	return llvm.Value{}
 }

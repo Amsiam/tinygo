@@ -66,9 +66,24 @@ define void @alias(ptr %obj, ptr %other, ptr %v) {
   ret void
 }
 
-; no window: an atomic store
+; a window: an atomic store (xchg)
 define void @atomic(ptr %obj, ptr %v) {
   call void @runtime.gcWriteBarrier(ptr %obj, ptr undef)
   store atomic ptr %v, ptr %obj seq_cst, align 8
   ret void
+}
+
+; a window: an exchange, whose result is the old value
+define ptr @swap(ptr %obj, ptr %v) {
+  call void @runtime.gcWriteBarrier(ptr %obj, ptr undef)
+  %old = atomicrmw xchg ptr %obj, ptr %v seq_cst, align 8
+  ret ptr %old
+}
+
+; a window: a compare-and-swap, whose result is the old value and the success flag
+define i1 @cas(ptr %obj, ptr %expected, ptr %v) {
+  call void @runtime.gcWriteBarrier(ptr %obj, ptr undef)
+  %r = cmpxchg ptr %obj, ptr %expected, ptr %v seq_cst seq_cst, align 8
+  %ok = extractvalue { ptr, i1 } %r, 1
+  ret i1 %ok
 }

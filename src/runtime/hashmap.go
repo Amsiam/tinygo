@@ -197,6 +197,9 @@ func hashmapClear(m *hashmap) {
 				barrierBulkSized(unsafe.Add(unsafe.Pointer(bucket), unsafe.Sizeof(hashmapBucket{})), bucketSize-unsafe.Sizeof(hashmapBucket{}))
 			}
 			memzero(unsafe.Add(unsafe.Pointer(bucket), unsafe.Sizeof(hashmapBucket{})), bucketSize-unsafe.Sizeof(hashmapBucket{}))
+			if gcBarrierEnabled {
+				barrierBulkEnd()
+			}
 
 			// Move on to the next bucket in the chain.
 			bucket = bucket.next
@@ -357,6 +360,9 @@ func hashmapStoreKey(m *hashmap, slotKey, key unsafe.Pointer) {
 			barrierBulk(slotKey, m.keySize, hashmapType(m).keyLayout)
 		}
 		memcpy(slotKey, key, m.keySize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 	}
 }
 
@@ -378,11 +384,17 @@ func hashmapStoreValue(m *hashmap, slotValue, value unsafe.Pointer) {
 			}
 		}
 		memcpy(p, value, m.valueSize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 	} else {
 		if gcBarrierEnabled {
 			barrierBulk(slotValue, m.valueSize, hashmapType(m).valueLayout)
 		}
 		memcpy(slotValue, value, m.valueSize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 	}
 }
 
@@ -435,13 +447,8 @@ func hashmapCopy(m *hashmap, sizeBits uint8) hashmap {
 	var value = alloc(m.valueSize, hashmapType(m).valueLayout)
 
 	for {
-		// key and value are reused: hashmapNext overwrites what the previous iteration left in them.
-		if gcBarrierEnabled {
-			barrierBulk(key, m.keySize, hashmapType(m).keyLayout)
-		}
-		if gcBarrierEnabled {
-			barrierBulk(value, m.valueSize, hashmapType(m).valueLayout)
-		}
+		// key and value are reused: hashmapNext overwrites what the previous iteration left in them, with
+		// its own barriers on those copies (a barrier here would begin a bulk range that no copy here ends).
 		if !hashmapNext(m, &it, key, value) {
 			break
 		}
@@ -464,6 +471,9 @@ func hashmapGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr, hash u
 			barrierBulkSized(value, uintptr(valueSize))
 		}
 		memzero(value, uintptr(valueSize))
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 		return false
 	}
 
@@ -483,6 +493,9 @@ func hashmapGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr, hash u
 						barrierBulkSized(value, m.valueSize)
 					}
 					memcpy(value, hashmapSlotValueData(m, slotValue), m.valueSize)
+					if gcBarrierEnabled {
+						barrierBulkEnd()
+					}
 					return true
 				}
 			}
@@ -495,6 +508,9 @@ func hashmapGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr, hash u
 		barrierBulkSized(value, m.valueSize)
 	}
 	memzero(value, m.valueSize)
+	if gcBarrierEnabled {
+		barrierBulkEnd()
+	}
 	return false
 }
 
@@ -528,12 +544,18 @@ func hashmapDelete(m *hashmap, key unsafe.Pointer, hash uint32) {
 						barrierBulkSized(slotKey, keySlotSize)
 					}
 					memzero(slotKey, keySlotSize)
+					if gcBarrierEnabled {
+						barrierBulkEnd()
+					}
 					slotValue := hashmapSlotValue(m, bucket, i)
 					valueSlotSize := hashmapValueSlotSize(m)
 					if gcBarrierEnabled {
 						barrierBulkSized(slotValue, valueSlotSize)
 					}
 					memzero(slotValue, valueSlotSize)
+					if gcBarrierEnabled {
+						barrierBulkEnd()
+					}
 					m.count--
 					return
 				}
@@ -599,6 +621,9 @@ func hashmapNext(m *hashmap, it *hashmapIterator, key, value unsafe.Pointer) boo
 			barrierBulkSized(key, m.keySize)
 		}
 		memcpy(key, hashmapSlotKeyData(m, slotKey), m.keySize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 
 		if it.buckets == m.buckets {
 			// Our view of the buckets is the same as the parent map.
@@ -608,6 +633,9 @@ func hashmapNext(m *hashmap, it *hashmapIterator, key, value unsafe.Pointer) boo
 				barrierBulkSized(value, m.valueSize)
 			}
 			memcpy(value, hashmapSlotValueData(m, slotValue), m.valueSize)
+			if gcBarrierEnabled {
+				barrierBulkEnd()
+			}
 			it.bucketIndex++
 		} else {
 			it.bucketIndex++
@@ -643,6 +671,9 @@ func hashmapBinaryGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr) 
 			barrierBulkSized(value, uintptr(valueSize))
 		}
 		memzero(value, uintptr(valueSize))
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 		return false
 	}
 	hash := hash32(key, m.keySize, m.seed)
@@ -677,6 +708,9 @@ func hashmapGenericGet(m *hashmap, key, value unsafe.Pointer, valueSize uintptr)
 			barrierBulkSized(value, uintptr(valueSize))
 		}
 		memzero(value, uintptr(valueSize))
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 		return false
 	}
 	hash := m.keyHash(key, m.keySize, m.seed)
@@ -798,6 +832,9 @@ func hashmapStringGet(m *hashmap, key string, value unsafe.Pointer, valueSize ui
 			barrierBulkSized(value, uintptr(valueSize))
 		}
 		memzero(value, uintptr(valueSize))
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 		return false
 	}
 	hash := hashmapStringHash(key, m.seed)

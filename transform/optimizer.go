@@ -61,7 +61,7 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 	// memmove calls into integer loads and stores and drops what the compiler recorded about them
 	// (docs/kb/barrier-store-sites.md, R4). With -gc-barrier=none (the default) nothing is added.
 	if mode := config.GCBarrier(); mode != "none" {
-		stats, err := InsertWriteBarriers(mod, mode, config.Options.GCBarrierSkipInit)
+		stats, err := InsertWriteBarriers(mod, mode, config.Options.GCBarrierSkipInit, lxrOnThreads(config))
 		if err != nil {
 			return []error{err}
 		}
@@ -158,10 +158,7 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 	// Second half of the write barrier for check and full: the inline fast path, now that heap-to-stack
 	// has decided which slots are in stack objects (see ExpandWriteBarriers).
 	if mode := config.GCBarrier(); mode == "check" || mode == "full" {
-		// Restartable windows (T-060) where threads can be stopped inside a barrier; TINYGO_LXR_WINDOWS=0
-		// leaves them out, for measuring what they cost (the result is then unsound on threads).
-		windows := config.GC() == "lxr" && config.Scheduler() == "threads" && config.GOOS() == "linux" && config.GOARCH() == "amd64" && os.Getenv("TINYGO_LXR_WINDOWS") != "0"
-		stats, err := ExpandWriteBarriers(mod, mode, windows)
+		stats, err := ExpandWriteBarriers(mod, mode, barrierWindows(config))
 		keepWriteBarrierEntryPoints(mod, mode, llvm.InternalLinkage)
 		if err != nil {
 			return []error{err}
@@ -312,4 +309,18 @@ var functionsUsedInTransforms = []string{
 	"runtime.alloc",
 	"runtime.free",
 	"runtime.nilPanic",
+}
+
+// lxrOnThreads reports whether threads can be stopped inside a barrier of -gc=lxr: pointer stores then get
+// restartable windows (T-060) and bulk copies end the ranges their barriers begin (T-068).
+func lxrOnThreads(config *compileopts.Config) bool {
+	mode := config.GCBarrier()
+	return (mode == "check" || mode == "full") && config.GC() == "lxr" && config.Scheduler() == "threads" &&
+		config.GOOS() == "linux" && config.GOARCH() == "amd64"
+}
+
+// barrierWindows: TINYGO_LXR_WINDOWS=0 leaves the windows out, for measuring what they cost (the result is
+// then unsound on threads). The bulk ranges stay: the runtime begins them in any case.
+func barrierWindows(config *compileopts.Config) bool {
+	return lxrOnThreads(config) && os.Getenv("TINYGO_LXR_WINDOWS") != "0"
 }

@@ -39,3 +39,7 @@ func barrierBulkSized(dst unsafe.Pointer, size uintptr) {
 		gcWriteBarrierBulk(dst, size)
 	}
 }
+
+// barrierBulkEnd follows the copy that a barrierBulk or barrierBulkSized call came before: on threads
+// under -gc=lxr it ends the bulk range that the barrier began (design L2-threads-windows s9).
+func barrierBulkEnd() { gcWriteBarrierBulkEnd() }
