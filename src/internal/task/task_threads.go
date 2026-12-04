@@ -41,6 +41,10 @@ type state struct {
 	// signal only sets *stopPending, and the thread stops itself when it leaves the section. The words
 	// live in the allocator's per-thread state, on cache lines no other thread writes (GCBindNoStop).
 	noStop, stopPending *uint32
+
+	// Set to 1 by the thread, from C, as its last access to this task once it has left activeTasks (design
+	// L3-thread-exit, T-071). Until then the task stays on exitingTasks, so that it is not freed.
+	exited uint32
 }
 
 // Goroutine counter, starting at 0 for the main goroutine.
@@ -54,6 +58,11 @@ var mainTask Task
 var activeTasks = &mainTask
 var activeTaskCount uint32 = 1
 var activeTaskLock PMutex
+
+// Tasks that have left activeTasks and whose threads may still be running (linked by QueueNext, under
+// activeTaskLock). A pause neither stops nor scans these threads; the list only keeps the tasks reachable
+// until each thread has set state.exited.
+var exitingTasks *Task
 var mainExitedByGoexit bool
 
 func OnSystemStack() bool {
@@ -127,6 +136,7 @@ func start(fn uintptr, args unsafe.Pointer, stackSize uintptr) {
 	// and the stop-the-world GC won't see threads that haven't started yet or
 	// are not fully started yet.
 	activeTaskLock.Lock()
+	pruneExiting()
 	errCode := tinygo_task_start(fn, args, t, &t.state.thread, &t.state.stackTop, stackSize)
 	if errCode != 0 {
 		runtimeFatal("could not start thread")
@@ -137,8 +147,11 @@ func start(fn uintptr, args unsafe.Pointer, stackSize uintptr) {
 	activeTaskLock.Unlock()
 }
 
+// taskExited is called by the thread's start function after the goroutine returned. It returns the word the
+// C side sets as the thread's last access to t.
+//
 //export tinygo_task_exited
-func taskExited(t *Task) {
+func taskExited(t *Task) *uint32 {
 	if verbose {
 		println("*** exit:", t.state.id)
 	}
@@ -146,6 +159,8 @@ func taskExited(t *Task) {
 	if exit(t) {
 		runtimeFatal("all goroutines are asleep - deadlock!")
 	}
+	gcPlantAfterExit(t)
+	return &t.state.exited
 }
 
 func exit(t *Task) bool {
@@ -155,6 +170,7 @@ func exit(t *Task) bool {
 	// Remove from the queue.
 	// TODO: this can be made more efficient by using a doubly linked list.
 	activeTaskLock.Lock()
+	pruneExiting()
 	found := false
 	for q := &activeTasks; *q != nil; q = &(*q).state.QueueNext {
 		if *q == t {
@@ -164,6 +180,11 @@ func exit(t *Task) bool {
 			break
 		}
 	}
+	if found {
+		// keep t reachable until its thread stops touching it (it sets state.exited)
+		t.state.QueueNext = exitingTasks
+		exitingTasks = t
+	}
 	deadlocked := mainExitedByGoexit && activeTaskCount == 0
 	activeTaskLock.Unlock()
 
@@ -172,6 +193,18 @@ func exit(t *Task) bool {
 		runtimeFatal("taskExited failed")
 	}
 	return deadlocked
+}
+
+// pruneExiting drops the tasks whose threads no longer touch them. Called with activeTaskLock held, and
+// never while the collector holds the log locks (its stores have write barriers).
+func pruneExiting() {
+	for q := &exitingTasks; *q != nil; {
+		if atomic.LoadUint32(&(*q).state.exited) != 0 || gcPlantDropExiting() {
+			*q = (*q).state.QueueNext
+		} else {
+			q = &(*q).state.QueueNext
+		}
+	}
 }
 
 func otherTasks(current *Task) uint32 {
@@ -199,7 +232,7 @@ func Goexit() {
 	if exit(t) {
 		runtimeFatal("all goroutines are asleep - deadlock!")
 	}
-	tinygo_task_exit()
+	tinygo_task_exit(&t.state.exited)
 }
 
 func CoroExit(next *Task) {
@@ -209,7 +242,7 @@ func CoroExit(next *Task) {
 		runtimeFatal("all goroutines are asleep - deadlock!")
 	}
 	scheduleTaskNoWake(next)
-	tinygo_task_exit()
+	tinygo_task_exit(&t.state.exited)
 }
 
 // Yield yields the current thread to the OS scheduler.
@@ -270,6 +303,10 @@ func GCStopWorldAndScan() {
 		// Don't allow new goroutines to be started while pausing/resuming threads
 		// in the stop-the-world phase.
 		activeTaskLock.Lock()
+
+		// Drop the exiting tasks whose threads are done with them: only now may a collection free them.
+		// Before gcBeforeStop, which takes the log locks that these stores' barriers need.
+		pruneExiting()
 
 		// Wait for threads to finish resuming.
 		scanWaitGroup.wait()
@@ -386,8 +423,10 @@ func tinygo_task_init(t *Task, thread *threadID, numCPU *int32)
 //go:linkname tinygo_task_start tinygo_task_start
 func tinygo_task_start(fn uintptr, args unsafe.Pointer, t *Task, thread *threadID, stackTop *uintptr, stackSize uintptr) int32
 
+// Stores 1 to *exited (the thread's last access to its task), then exits the thread.
+//
 //go:linkname tinygo_task_exit tinygo_task_exit_thread
-func tinygo_task_exit()
+func tinygo_task_exit(exited *uint32)
 
 // Pause the thread by sending it a signal.
 //

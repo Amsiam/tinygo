@@ -6,3 +6,7 @@ package task
 func gcThreadExit(t *Task) {}
 
 func gcBeforeStop() {}
+
+func gcPlantAfterExit(t *Task) {}
+
+func gcPlantDropExiting() bool { return false }

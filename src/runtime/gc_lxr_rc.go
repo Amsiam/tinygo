@@ -3,8 +3,8 @@
 package runtime
 
 // The reference counting pause of -gc=lxr -gc-barrier=full (design L2 sections 2, 4 and 6; D-019, D-022,
-// D-023). Only for a single thread of execution (D-021): with threads the barrier is not yet safe against a
-// stop between it and the store, and those builds trace.
+// D-023). On -scheduler=threads too since T-069 (design L2-rc-threads), with the restartable barrier
+// windows of T-060 and T-068.
 //
 // The count of an object is the number of heap slots holding a counted reference to it, plus the
 // references that roots held at the last pause. A pause

@@ -141,7 +141,7 @@ void tinygo_task_init(void *mainTask, pthread_t *thread, int *numCPU, void *cont
     *numCPU = num;
 }
 
-void tinygo_task_exited(void*);
+uint32_t *tinygo_task_exited(void*);
 
 // Helper to start a goroutine while also storing the 'task' structure.
 static void* start_wrapper(void *arg) {
@@ -165,8 +165,10 @@ static void* start_wrapper(void *arg) {
     // Run the goroutine function.
     start(args);
 
-    // Notify the Go side this thread will exit.
-    tinygo_task_exited(current_task);
+    // Notify the Go side this thread will exit. The store to *exited is the thread's last access to its
+    // task: until then the task stays reachable (T-071).
+    uint32_t *exited = tinygo_task_exited(current_task);
+    __atomic_store_n(exited, 1, __ATOMIC_RELEASE);
 
     return NULL;
 };
@@ -217,7 +219,8 @@ void* tinygo_task_current(void) {
 }
 
 // Exit the current thread.
-void tinygo_task_exit_thread(void) {
+void tinygo_task_exit_thread(uint32_t *exited) {
+    __atomic_store_n(exited, 1, __ATOMIC_RELEASE); // the last access to the task (T-071)
     pthread_exit(NULL);
 }
 

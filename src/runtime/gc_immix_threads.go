@@ -52,6 +52,11 @@ func immixBeforeStop() { lxrLockLogs() }
 // immixAfterFlush releases what immixBeforeStop took.
 func immixAfterFlush() { lxrUnlockLogs() }
 
+// immixPauseCount is the collection count, for the planted touch of the T-071 test.
+//
+//go:linkname immixPauseCount internal/task.gcPauseCount
+func immixPauseCount() uint32 { return atomic.LoadUint32(&gcNumGC) }
+
 // immixThreadExit is called when a thread's task leaves the active list.
 //
 //go:linkname immixThreadExit internal/task.gcThreadExit
