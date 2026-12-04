@@ -1,4 +1,4 @@
-//go:build gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none) && !lxr_trace
+//go:build gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none || scheduler.threads) && !lxr_trace
 
 package runtime
 
@@ -83,15 +83,22 @@ func lxrVisitBackup(slot, value uintptr) {
 			lxrReach(obj, kind)
 		}
 	case lxrPhaseTraceSlot:
-		if lxrBitGet(&lxrCounted, slot) {
-			obj, kind := lxrLive(value)
+		if v, counted := lxrSlotCounted(slot, value); counted {
+			obj, kind := lxrLive(v)
 			if obj == 0 {
-				lxrBroken("backup trace: a counted slot refers to nothing", slot, value)
+				lxrBroken("backup trace: a counted slot refers to nothing", slot, v)
 			}
 			lxrReach(obj, kind)
 		}
+		if lxrNCarried != 0 && lxrCarriedFind(slot) != nil {
+			// What a carried slot holds now may be held by it alone (a copy moved it here): it is
+			// reachable, and is counted when the entry is applied (design L2-rc-threads s3 point 3).
+			if obj, kind := lxrLive(value); obj != 0 {
+				lxrReach(obj, kind)
+			}
+		}
 	case lxrPhaseRecount:
-		if lxrBitGet(&lxrCounted, slot) {
+		if value, counted := lxrSlotCounted(slot, value); counted {
 			obj, _ := lxrFind(value)
 			lxrRCInc(obj)
 		}

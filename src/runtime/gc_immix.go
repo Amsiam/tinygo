@@ -85,6 +85,10 @@ type immixThread struct {
 	next                          *immixThread
 	poolNext                      *immixThread
 	pooled                        bool
+	// threads: the no-stop words of this state's thread (immixEnter), with the state padded and aligned to
+	// whole cache lines so that no other thread writes them (or the cursors)
+	noStop, stopPending uint32
+	_                   [immixThreadPad]byte
 }
 
 // immixRegion is address space that is reserved without access rights and made read/write on demand.
@@ -317,30 +321,45 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 		runtimeFatal("out of memory")
 	}
 	th := immixLocal()
+	// On threads, from reading the cursor to a finished object no collection may stop this thread
+	// (design L2-rc-threads s2): it would take the hole back while the object is half made. A refill
+	// returns inside the section, which it entered before it let go of gcLock.
 	if total <= immixLineSize {
+		immixEnter(th)
 		p := th.cursor
 		if p+total <= th.limit {
 			th.cursor = p + total
-			return immixInit(th, p, total, hdr, lay, size)
+			obj := immixInit(th, p, total, hdr, lay, size)
+			immixLeave(th)
+			return obj
 		}
+		immixLeave(th)
 		immixRefillSmall(th)
 		p = th.cursor
 		th.cursor = p + total
-		return immixInit(th, p, total, hdr, lay, size)
+		obj := immixInit(th, p, total, hdr, lay, size)
+		immixLeave(th)
+		return obj
 	}
 	if total <= immixMaxSmall {
 		// Not tried here: the Immix paper (p. 4) lets a medium object use the current hole first.
 		// Measured on these workloads it made tight heaps worse (T-059 evidence): mixing medium and small
 		// objects in holes breaks the whole-block reclamation that medium-only blocks give.
+		immixEnter(th)
 		p := th.ovfCursor
 		if p+total <= th.ovfLimit {
 			th.ovfCursor = p + total
-			return immixInit(th, p, total, hdr, lay, size)
+			obj := immixInit(th, p, total, hdr, lay, size)
+			immixLeave(th)
+			return obj
 		}
+		immixLeave(th)
 		immixRefillOverflow(th, total)
 		p = th.ovfCursor
 		th.ovfCursor = p + total
-		return immixInit(th, p, total, hdr, lay, size)
+		obj := immixInit(th, p, total, hdr, lay, size)
+		immixLeave(th)
+		return obj
 	}
 	return immixAllocLarge(th, total, lay, size)
 }
@@ -382,6 +401,7 @@ func immixRefillSmall(th *immixThread) {
 	}
 	immixAllocSince += end - start
 	th.cursor, th.limit, th.holeStart = start, end, start
+	immixEnter(th) // left by the caller, after the object is made
 	gcLock.Unlock()
 	if dirty {
 		immixClearRange(start, end)
@@ -423,6 +443,7 @@ func immixRefillOverflow(th *immixThread, total uintptr) {
 		if start, end, found := immixTakeHoleFit((total + immixLineSize - 1) >> immixLineShift); found {
 			immixAllocSince += end - start
 			th.ovfCursor, th.ovfLimit, th.ovfStart = start, end, start
+			immixEnter(th) // left by the caller, after the object is made
 			gcLock.Unlock()
 			immixClearRange(start, end)
 			lxrHandOut(start, end)
@@ -437,6 +458,7 @@ func immixRefillOverflow(th *immixThread, total uintptr) {
 	end := start + immixBlockSize
 	immixAllocSince += immixBlockSize
 	th.ovfCursor, th.ovfLimit, th.ovfStart = start, end, start
+	immixEnter(th) // left by the caller, after the object is made
 	gcLock.Unlock()
 	if dirty {
 		immixClearRange(start, end)
@@ -517,6 +539,7 @@ func immixAllocLarge(th *immixThread, total, lay, size uintptr) unsafe.Pointer {
 	// Until the object is initialised the collector must see an empty header, not stale data.
 	*(*uintptr)(unsafe.Pointer(addr)) = 0
 	*(*uintptr)(unsafe.Pointer(addr + 8)) = 0
+	immixEnter(th) // no collection until the object is made (design L2-rc-threads, review finding 2)
 	gcLock.Unlock()
 	if dirty {
 		lxrClearLines(addr, addr+n<<immixBlockShift)
@@ -527,6 +550,7 @@ func immixAllocLarge(th *immixThread, total, lay, size uintptr) unsafe.Pointer {
 	*(*uintptr)(unsafe.Pointer(addr)) = lay // written last: from here on the collector scans the object
 	th.bytes += uint64(total)
 	th.count++
+	immixLeave(th)
 	return unsafe.Pointer(addr + 16)
 }
 
@@ -891,7 +915,8 @@ func immixNewThread(slot *uintptr) *immixThread {
 		th.poolNext = nil
 		th.pooled = false
 	} else {
-		size := immixRoundUp(unsafe.Sizeof(immixThread{}), immixGranule)
+		size := immixRoundUp(unsafe.Sizeof(immixThread{}), 128)
+		immixThreadTop = immixRoundUp(immixThreadTop, 128)
 		immixThreadMem.ensure(immixThreadTop + size)
 		th = (*immixThread)(unsafe.Pointer(immixThreadMem.base + immixThreadTop))
 		immixThreadTop += size
@@ -899,6 +924,7 @@ func immixNewThread(slot *uintptr) *immixThread {
 		immixRegistry = th
 	}
 	gcLock.Unlock()
+	immixBindThread(th) // also for a reused state: the words belong to this thread's task (review finding 5)
 	*slot = uintptr(unsafe.Pointer(th))
 	return th
 }
@@ -910,6 +936,7 @@ func immixRetire(th *immixThread) {
 	th.bytes, th.count = 0, 0
 	th.cursor, th.limit, th.holeStart = 0, 0, 0
 	th.ovfCursor, th.ovfLimit, th.ovfStart = 0, 0, 0
+	th.noStop, th.stopPending = 0, 0
 	th.pooled = true
 	th.poolNext = immixPool
 	immixPool = th

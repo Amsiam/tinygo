@@ -219,7 +219,7 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit, bulkEnd bool) (
 					// Operands: pointer, value. Only an exchange installs the value as is.
 					// (go-llvm has no accessor for the operation, so it is read from the printed instruction.)
 					if inst.Operand(1).Type().TypeKind() == llvm.PointerTypeKind && strings.Contains(inst.String(), "atomicrmw xchg") {
-						if k := classifyDest(inst.Operand(0), inst); k == destHeap {
+						if k := classifyDest(inst.Operand(0), inst); k == destHeap || (bulkEnd && k == destFresh) {
 							emitSlot(inst, inst.Operand(0))
 							stats.Atomics++
 						}
@@ -227,7 +227,7 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit, bulkEnd bool) (
 				case opAtomicCmpXchg:
 					// Operands: pointer, expected, new.
 					if inst.Operand(2).Type().TypeKind() == llvm.PointerTypeKind {
-						if k := classifyDest(inst.Operand(0), inst); k == destHeap {
+						if k := classifyDest(inst.Operand(0), inst); k == destHeap || (bulkEnd && k == destFresh) {
 							emitSlot(inst, inst.Operand(0))
 							stats.Atomics++
 						}
@@ -244,7 +244,9 @@ func InsertWriteBarriers(mod llvm.Module, mode string, skipInit, bulkEnd bool) (
 							stats.UntypedBulk++
 							continue
 						}
-						if k := classifyDest(inst.Operand(0), inst); k != destHeap {
+						// On threads a collection may promote a fresh object while it is filled (design
+						// L2-rc-threads s4): fresh destinations get the barrier too.
+						if k := classifyDest(inst.Operand(0), inst); k != destHeap && !(bulkEnd && k == destFresh) {
 							continue // memory that needs no barrier; skipped like the stores
 						}
 						call(bulk, inst, inst.Operand(0), inst.Operand(2))

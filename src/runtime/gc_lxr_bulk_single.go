@@ -9,3 +9,7 @@ func lxrBulkBegin(start, end uintptr) {}
 func gcWriteBarrierBulkEnd() {}
 
 func lxrBulkCovers(addr uintptr) bool { return false }
+
+func lxrBulkAny() bool { return false }
+
+func lxrPlantedNoCarry() bool { return false }

@@ -36,6 +36,11 @@ type state struct {
 	// The heap range a bulk copy of -gc=lxr is writing, from its barrier until the copy is done (end 0:
 	// none). See GCBulkBegin.
 	bulkStart, bulkEnd atomic.Uintptr
+
+	// A no-stop section of the allocator (design L2-rc-threads s2): while *noStop is set, the GC stop
+	// signal only sets *stopPending, and the thread stops itself when it leaves the section. The words
+	// live in the allocator's per-thread state, on cache lines no other thread writes (GCBindNoStop).
+	noStop, stopPending *uint32
 }
 
 // Goroutine counter, starting at 0 for the main goroutine.
@@ -338,6 +343,12 @@ var stackScanLock PMutex
 
 //export tinygo_task_gc_pause
 func tingyo_task_gc_pause(sig int32) {
+	if s := &Current().state; s.noStop != nil && atomic.LoadUint32(s.noStop) != 0 && lxrNoNoStop == 0 {
+		// inside a no-stop section: the thread stops when it leaves it (GCNoStopLeft)
+		atomic.StoreUint32(s.stopPending, 1)
+		return
+	}
+
 	// Write the entrty stack pointer to the state.
 	Current().state.stackBottom = uintptr(stacksave())
 
@@ -415,8 +426,30 @@ func GCBulkEnd() {
 	Current().state.bulkEnd.Store(0)
 }
 
+// GCBulkAny reports whether any thread has a bulk range open. Only while the world is stopped.
+func GCBulkAny() bool {
+	if lxrNoRanges != 0 {
+		return false
+	}
+	for t := activeTasks; t != nil; t = t.state.QueueNext {
+		if t.state.bulkEnd.Load() != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 //go:extern tinygo_lxr_no_ranges
 var lxrNoRanges int32
+
+//go:extern tinygo_lxr_no_nostop
+var lxrNoNoStop int32
+
+//go:extern tinygo_lxr_no_carry
+var lxrNoCarry int32
+
+// GCPlantedNoCarry reports the planted bug TINYGO_LXR_NO_CARRY=1 (T-069 tests).
+func GCPlantedNoCarry() bool { return lxrNoCarry != 0 }
 
 // GCBulkCovers reports whether addr is in a thread's bulk range. Only while the world is stopped.
 func GCBulkCovers(addr uintptr) bool {
@@ -429,4 +462,24 @@ func GCBulkCovers(addr uintptr) bool {
 		}
 	}
 	return false
+}
+
+// GCBindNoStop tells the stop handler of the current thread where its no-stop words are; nil, nil when
+// its allocator state goes away.
+func GCBindNoStop(noStop, pending *uint32) {
+	s := &Current().state
+	s.noStop, s.stopPending = noStop, pending
+}
+
+// GCUnbindNoStop is GCBindNoStop(nil, nil) for an exiting task t.
+func GCUnbindNoStop(t *Task) { t.state.noStop, t.state.stopPending = nil, nil }
+
+// GCNoStopLeft is called by a thread that left a no-stop section with a stop pending: it stops now, in an
+// ordinary signal handler call, so that the stack scan sees its registers in the signal frame.
+//
+//go:noinline
+func GCNoStopLeft() {
+	s := &Current().state
+	atomic.StoreUint32(s.stopPending, 0)
+	tinygo_task_send_gc_signal(s.thread)
 }

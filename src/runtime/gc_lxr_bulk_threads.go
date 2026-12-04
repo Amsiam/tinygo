@@ -18,3 +18,7 @@ func gcWriteBarrierBulkEnd() { task.GCBulkEnd() }
 
 // lxrBulkCovers reports whether a collection must leave the slot at addr in the log. World stopped.
 func lxrBulkCovers(addr uintptr) bool { return task.GCBulkCovers(addr) }
+
+func lxrBulkAny() bool { return task.GCBulkAny() }
+
+func lxrPlantedNoCarry() bool { return task.GCPlantedNoCarry() }

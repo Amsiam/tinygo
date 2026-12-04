@@ -59,6 +59,8 @@ extern uintptr_t __start_lxr_windows[] __attribute__((weak));
 extern uintptr_t __stop_lxr_windows[] __attribute__((weak));
 static int lxr_no_rewind; // TINYGO_LXR_NO_REWIND=1: the planted bug of the T-060 stress test
 int tinygo_lxr_no_ranges;  // TINYGO_LXR_NO_RANGES=1: collections ignore bulk ranges (planted bug, T-068)
+int tinygo_lxr_no_nostop;  // TINYGO_LXR_NO_NOSTOP=1: the allocator's no-stop sections are ignored (T-069)
+int tinygo_lxr_no_carry;   // TINYGO_LXR_NO_CARRY=1: pauses ignore carried log entries (T-069)
 
 static int lxr_window_cmp(const void *a, const void *b) {
     uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
@@ -114,6 +116,10 @@ void tinygo_task_init(void *mainTask, pthread_t *thread, int *numCPU, void *cont
     lxr_no_rewind = nr != NULL && nr[0] == '1';
     const char *ng = getenv("TINYGO_LXR_NO_RANGES");
     tinygo_lxr_no_ranges = ng != NULL && ng[0] == '1';
+    const char *nn = getenv("TINYGO_LXR_NO_NOSTOP");
+    tinygo_lxr_no_nostop = nn != NULL && nn[0] == '1';
+    const char *nc = getenv("TINYGO_LXR_NO_CARRY");
+    tinygo_lxr_no_carry = nc != NULL && nc[0] == '1';
     lxr_windows_sort();
     act.sa_sigaction = tinygo_task_gc_pause_info;
     act.sa_flags = SA_RESTART | SA_SIGINFO;

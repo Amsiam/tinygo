@@ -4,12 +4,16 @@ package runtime
 
 import (
 	"internal/task"
+	"sync/atomic"
 	"unsafe"
 )
 
 // With the threads scheduler every goroutine is an OS thread with its own allocator state. The
 // state lives outside the collected heap; the task struct only holds a pointer to it (see
 // internal/task/gc_data_immix.go).
+
+// immixThreads: other threads run while one collects (design L2-rc-threads).
+const immixThreads = true
 
 // immixBoot is used by allocations that happen before the main task exists. There are none in
 // practice (task.Init runs right after initHeap), it only makes alloc total.
@@ -57,8 +61,34 @@ func immixThreadExit(t *task.Task) {
 	if p == 0 {
 		return
 	}
+	task.GCUnbindNoStop(t)
 	gcLock.Lock()
 	immixRetire((*immixThread)(unsafe.Pointer(p)))
 	gcLock.Unlock()
 	*local = 0
 }
+
+// immixEnter and immixLeave bracket a no-stop section of the allocator (design L2-rc-threads s2): the GC
+// stop signal is deferred while the thread is inside, and taken when it leaves. Nothing inside may take
+// gcLock or block. The entry is an atomic read-modify-write, so that no load of the allocator's state is
+// moved before it; the leave stores before it reads whether a stop is pending.
+func immixEnter(th *immixThread) {
+	if !immixNoStopOff {
+		atomic.SwapUint32(&th.noStop, 1)
+	}
+}
+
+func immixLeave(th *immixThread) {
+	if !immixNoStopOff {
+		atomic.StoreUint32(&th.noStop, 0)
+		if atomic.LoadUint32(&th.stopPending) != 0 {
+			task.GCNoStopLeft()
+		}
+	}
+}
+
+// immixBindThread points the calling thread's stop handler at the state's words: for a new state and a
+// reused one (a reused state's words are the new thread's, review finding 5).
+func immixBindThread(th *immixThread) { task.GCBindNoStop(&th.noStop, &th.stopPending) }
+
+const immixThreadPad = 64

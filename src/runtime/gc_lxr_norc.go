@@ -1,4 +1,4 @@
-//go:build gc.immix && !(gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none) && !lxr_trace)
+//go:build gc.immix && !(gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none || scheduler.threads) && !lxr_trace)
 
 package runtime
 

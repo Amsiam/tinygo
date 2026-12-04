@@ -13,9 +13,6 @@ package runtime
 
 import "unsafe"
 
-// lxrManual stops slices: pending decrements and trace work wait for the hooks or the next pause.
-var lxrManual bool
-
 func lxrTestManual() { lxrManual = true }
 
 // lxrTestRun runs f with gcLock held, below a zeroed frame that covers the dead frames of earlier calls

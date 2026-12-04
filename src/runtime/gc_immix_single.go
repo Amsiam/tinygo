@@ -17,3 +17,12 @@ func immixLogState() *immixThread { return &immixSingle }
 
 // With one thread of execution nothing can be inside the barrier while the collector runs.
 func immixAfterFlush() {}
+
+const immixThreads = false
+
+// Without threads a collection runs only on the allocating goroutine: no no-stop sections.
+func immixEnter(th *immixThread)      {}
+func immixLeave(th *immixThread)      {}
+func immixBindThread(th *immixThread) {}
+
+const immixThreadPad = 0

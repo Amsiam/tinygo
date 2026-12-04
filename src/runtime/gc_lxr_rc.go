@@ -1,4 +1,4 @@
-//go:build gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none) && !lxr_trace
+//go:build gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none || scheduler.threads) && !lxr_trace
 
 package runtime
 
@@ -169,10 +169,10 @@ func lxrVisit(slot, value uintptr) {
 	case lxrPhaseSlot:
 		lxrCountSlot(slot, value)
 	case lxrPhaseKill:
-		if lxrBitGet(&lxrCounted, slot) {
-			obj, kind := lxrFind(value)
+		if v, counted := lxrSlotCounted(slot, value); counted {
+			obj, kind := lxrFind(v)
 			if obj == 0 {
-				lxrBroken("a counted slot of a dead object refers to nothing", slot, value)
+				lxrBroken("a counted slot of a dead object refers to nothing", slot, v)
 			}
 			lxrDec(obj, kind)
 		}
@@ -242,7 +242,7 @@ func lxrScanSlots(lay, start, n uintptr, f func(slot, value uintptr)) {
 
 // lxrReleaseSlot takes back the count a slot of a dead object holds.
 func lxrReleaseSlot(slot, value uintptr) {
-	if lxrBitGet(&lxrCounted, slot) {
+	if value, counted := lxrSlotCounted(slot, value); counted {
 		obj, kind := lxrFind(value)
 		if obj == 0 {
 			lxrBroken("a counted slot of a dead object refers to nothing", slot, value)
@@ -313,7 +313,7 @@ func lxrPromoteAll() {
 		case lay == 0:
 			lxrBroken("an object without a layout was promoted", obj, 0) // only possible with threads
 		case !gcLayout(lay).pointerFree():
-			lxrScanSlots(lay, payload, n, lxrCountSlot)
+			lxrScanSlots(lay, payload, n, lxrPromoteSlot)
 		}
 	}
 }
@@ -328,6 +328,7 @@ func lxrFree(obj, kind uintptr) {
 		lxrClearLines(obj, obj+bytes)
 		return
 	}
+	lxrDropCarried(obj, obj+bytes)
 	lxrRCSet(obj, 0)
 	lxrTrailingLines(obj, kind, 0)
 	lxrClearBits(&lxrUnlog, obj, obj+bytes)
@@ -368,6 +369,10 @@ func lxrPause() {
 
 	// Finish first (design L3 s1): what the slices left is done before any word is resolved, so that no
 	// conservative root can name an object that is dead but not yet freed.
+	if immixThreads && (lxrPending.top != 0 || lxrTPhase != lxrTOff) {
+		// this runs before the world is stopped: on threads nothing may be left from the last pause
+		runtimeFatal("lxr: collection work left between pauses on threads")
+	}
 	lxrDrain(0)
 	// (No verification here: the program's stores since the last pause are not counted yet. The check at
 	// the end of the pause holds with decrements pending: they only make counts too high.)
@@ -397,7 +402,10 @@ func lxrPause() {
 	}
 	lxrConservative, lxrKept = lxrKept, lxrConservative
 	tRoots := gcStatsNow()
-	lxrFlushLogs() // lxrApplyEntry
+	lxrFlushLogs()    // lxrApplyEntry
+	immixAfterFlush() // the log locks the collection took before it stopped the world (threads)
+	lxrCarriedReset() // entries of slots in open bulk ranges (threads)
+	lxrCarriedRoots()
 	tLogs := gcStatsNow()
 	lxrPromoteAll()
 	tPromote := gcStatsNow()
@@ -474,13 +482,19 @@ func lxrPause() {
 	immixMallocsAtGC = immixTotalMallocs()
 }
 
+// lxrManual stops slices: pending decrements and trace work wait for the test hooks
+// (gc_lxr_tracehooks.go) or the next pause.
+var lxrManual bool
+
 // ---- lazy decrements (design L3 section 2) --------------------------------------------------------
 
 var (
-	lxrLazy        = true           // leave a paced pause's decrements to slices
+	// On threads every decrement and trace runs with the world stopped (design L2-rc-threads s0): a slice
+	// would run beside the other threads.
+	lxrLazy        = !immixThreads  // leave a paced pause's decrements to slices
 	lxrSliceBudget = int64(100_000) // nanoseconds a slice may take
 	lxrTraceSlice  = int64(1)       // a slice that also traces may take this many budgets (1, 3, 10 measured: no gain)
-	lxrSliced      = true           // backup traces in slices (design L3 s3); false: stop the world
+	lxrSliced      = !immixThreads  // backup traces in slices (design L3 s3); false: stop the world
 	lxrPending     lxrList          // decrements not yet applied
 
 	// what the slices since the last pause did (reported by the stats build)

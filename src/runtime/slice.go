@@ -46,7 +46,15 @@ func sliceGrow(oldBuf unsafe.Pointer, oldLen, oldCap, newCap, elemSize uintptr, 
 	buf := alloc(newCap*elemSize, layout)
 	if oldLen > 0 {
 		// copy any data to new slice
+		if gcBarrierEnabled {
+			// buf is new, so nothing is logged, but on threads a collection may promote buf while this
+			// copy runs: the range keeps it from arming the slots under the copy (design L2-rc-threads s4)
+			barrierBulk(buf, oldLen*elemSize, layout)
+		}
 		memmove(buf, oldBuf, oldLen*elemSize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 	}
 
 	return buf, oldLen, newCap

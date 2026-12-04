@@ -111,6 +111,9 @@ func lxrFlushLogs() {
 			c := (*lxrChunk)(unsafe.Pointer(p))
 			for i := uintptr(0); i < c.n; i++ {
 				e := c.entries[i]
+				if e.slot&^1 == 0 {
+					continue // a carried entry whose object was freed (lxrDropCarried)
+				}
 				if lxrBulkCovers(e.slot &^ 1) {
 					// A bulk copy into this slot may still store after this collection, without a log
 					// entry: the epoch of the slot stays open, with its bit clear, until the copy has ended

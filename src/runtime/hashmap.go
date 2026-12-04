@@ -353,7 +353,13 @@ func hashmapSet(m *hashmap, key unsafe.Pointer, value unsafe.Pointer, hash uint3
 func hashmapStoreKey(m *hashmap, slotKey, key unsafe.Pointer) {
 	if m.flags&hashmapFlagIndirectKey != 0 {
 		p := alloc(m.keySize, hashmapType(m).keyLayout)
+		if gcBarrierEnabled { // new memory: only the range matters (see sliceGrow)
+			barrierBulk(p, m.keySize, hashmapType(m).keyLayout)
+		}
 		memcpy(p, key, m.keySize)
+		if gcBarrierEnabled {
+			barrierBulkEnd()
+		}
 		*(*unsafe.Pointer)(slotKey) = p
 	} else {
 		if gcBarrierEnabled {
@@ -378,10 +384,9 @@ func hashmapStoreValue(m *hashmap, slotValue, value unsafe.Pointer) {
 			// First insert: allocate backing storage.
 			p = alloc(m.valueSize, hashmapType(m).valueLayout)
 			*(*unsafe.Pointer)(slotValue) = p
-		} else {
-			if gcBarrierEnabled { // overwrites the existing backing
-				barrierBulk(p, m.valueSize, hashmapType(m).valueLayout)
-			}
+		}
+		if gcBarrierEnabled { // overwrites the existing backing, or new memory (only the range matters then)
+			barrierBulk(p, m.valueSize, hashmapType(m).valueLayout)
 		}
 		memcpy(p, value, m.valueSize)
 		if gcBarrierEnabled {

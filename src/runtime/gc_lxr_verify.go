@@ -1,4 +1,4 @@
-//go:build gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none) && !lxr_trace && gcimmix_verify
+//go:build gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none || scheduler.threads) && !lxr_trace && gcimmix_verify
 
 package runtime
 
@@ -26,7 +26,18 @@ func lxrVerifyWord(slot, value uintptr) {
 		lxrBroken("verify: lxrFind and immixResolve disagree", slot, value)
 	}
 	live := obj != 0 && lxrRCGet(obj) != 0
-	if slot != 0 && lxrSlotChecked {
+	carried := false
+	if slot != 0 && lxrNCarried != 0 {
+		if e := lxrCarriedFind(slot); e != nil {
+			// The slot counts the entry's old value until a copy has ended (design L2-rc-threads s3): that
+			// one must be alive; what the slot holds now is followed if it is counted, and may not be yet.
+			carried = true
+			if o, _ := lxrFind(e.old); e.slot&1 != 0 && (o == 0 || lxrRCGet(o) == 0) {
+				lxrBroken("verify: a carried entry counts freed memory", slot, e.old)
+			}
+		}
+	}
+	if slot != 0 && lxrSlotChecked && !carried {
 		if counted := lxrBitGet(&lxrCounted, slot); counted != live {
 			if live {
 				lxrBroken("verify: a slot refers to a counted object and is not marked counted", slot, value)
