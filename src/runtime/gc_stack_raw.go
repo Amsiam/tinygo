@@ -38,6 +38,10 @@ func scanstack(sp uintptr) {
 	// Mark current stack.
 	// This function is called by scanCurrentStack, after pushing all registers onto the stack.
 	// Callee-saved registers have been pushed onto stack by tinygo_localscan, so this will scan them too.
+	if pinStudyOn && psCapturing {
+		pinStudyCaptureSP(sp) // the pinning study records where the program's stack ends (T-064)
+		return
+	}
 	if task.OnSystemStack() {
 		// This is the system stack.
 		// Scan all words on the stack.

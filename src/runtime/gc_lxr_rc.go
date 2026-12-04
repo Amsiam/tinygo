@@ -306,6 +306,9 @@ func lxrPromoteAll() {
 		obj, kind := e&^(immixGranule-1), e&(immixGranule-1)
 		lay, payload, n := lxrPayload(obj, kind)
 		lxrNPromoted++
+		if pinStudyOn {
+			pinStudyYoung(e) // the pinning study (T-064): survivors of their first pause
+		}
 		switch {
 		case lay == uintptr(gclayout.Conservative):
 			lxrConservative.push(e)
@@ -466,6 +469,9 @@ func lxrPause() {
 	lxrSweep()
 	memzero(unsafe.Pointer(lxrYoung.base), immixTop*immixLinesPerBlock)
 	lxrVerify()
+	if pinStudyOn {
+		pinStudySample() // the pinning study (T-064); it lengthens the timed pause: study builds are not timed
+	}
 	gcResumeWorld()
 
 	end := gcStatsNow()

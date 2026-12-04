@@ -595,6 +595,9 @@ func GC() {
 // immixCollect runs a stop-the-world, non-moving collection. Called with gcLock held.
 func immixCollect() {
 	if lxrRCMode {
+		if pinStudyOn {
+			pinStudyCapture() // the pinning study (T-064): where the program's stack ends
+		}
 		lxrPause() // reference counting instead of tracing (gc_lxr_rc.go)
 		return
 	}
