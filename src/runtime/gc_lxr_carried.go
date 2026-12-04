@@ -33,8 +33,15 @@ func lxrCarriedReset() {
 		for p := th.log.full; p != 0; p = (*lxrChunk)(unsafe.Pointer(p)).next {
 			c := (*lxrChunk)(unsafe.Pointer(p))
 			for i := uintptr(0); i < c.n; i++ {
-				if c.entries[i].slot&^1 != 0 {
-					lxrCarriedAdd(&c.entries[i])
+				if e := &c.entries[i]; e.slot&^1 != 0 {
+					lxrCarriedAdd(e)
+					if e.slot&1 != 0 && lxrTPhase == lxrTMarking && lxrPlant() != 3 {
+						// the value the slot held before the copy: a snapshot edge, like an applied entry's
+						// (design L3-threads-concurrent, review finding 1)
+						if obj, kind := lxrFind(e.old); obj != 0 {
+							lxrTReach(obj, kind)
+						}
+					}
 				}
 			}
 		}
@@ -112,6 +119,9 @@ func lxrPromoteSlot(slot, value uintptr) {
 		lxrInc(obj, kind)
 		lxrBitSet(&lxrCounted, slot)
 		counted = 1
+		if lxrTPhase == lxrTMarking {
+			lxrTReach(obj, kind)
+		}
 	} else {
 		lxrBitClear(&lxrCounted, slot)
 	}

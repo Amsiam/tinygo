@@ -22,3 +22,8 @@ func lxrBulkCovers(addr uintptr) bool { return task.GCBulkCovers(addr) }
 func lxrBulkAny() bool { return task.GCBulkAny() }
 
 func lxrPlantedNoCarry() bool { return task.GCPlantedNoCarry() }
+
+// lxrPlant is a numbered planted bug of the T-070 tests (TINYGO_LXR_PLANT=n), 0 normally:
+// 1 logged old values not marked (SATB), 2 no allocate-black, 3 carried old values not marked,
+// 4 slices resolve with lxrFind instead of lxrFindCounted.
+func lxrPlant() int { return task.GCPlant() }

@@ -448,6 +448,12 @@ var lxrNoNoStop int32
 //go:extern tinygo_lxr_no_carry
 var lxrNoCarry int32
 
+//go:extern tinygo_lxr_plant
+var lxrPlant int32
+
+// GCPlant returns the planted bug TINYGO_LXR_PLANT=n of the T-070 tests (0: none).
+func GCPlant() int { return int(lxrPlant) }
+
 // GCPlantedNoCarry reports the planted bug TINYGO_LXR_NO_CARRY=1 (T-069 tests).
 func GCPlantedNoCarry() bool { return lxrNoCarry != 0 }
 

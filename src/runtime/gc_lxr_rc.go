@@ -139,7 +139,7 @@ func lxrInc(obj, kind uintptr) {
 	immixLiveBytes += uint64(lxrObjectBytes(obj, kind))
 	immixLiveObjects++
 	lxrPromoted.push(obj | kind)
-	if lxrTPhase != lxrTOff {
+	if lxrTPhase != lxrTOff && lxrPlant() != 2 {
 		lxrTMark(obj) // new since the snapshot: kept, not scanned ("allocate black")
 	}
 }
@@ -278,7 +278,7 @@ func lxrApplyEntry(e lxrEntry) {
 			lxrBroken("a counted old value refers to nothing", slot, e.old)
 		}
 		lxrDecs.push(obj | kind)
-		if lxrTPhase == lxrTMarking {
+		if lxrTPhase == lxrTMarking && lxrPlant() != 1 {
 			lxrTReach(obj, kind) // the value the slot held before: a snapshot edge (SATB)
 		}
 	}
@@ -369,10 +369,6 @@ func lxrPause() {
 
 	// Finish first (design L3 s1): what the slices left is done before any word is resolved, so that no
 	// conservative root can name an object that is dead but not yet freed.
-	if immixThreads && (lxrPending.top != 0 || lxrTPhase != lxrTOff) {
-		// this runs before the world is stopped: on threads nothing may be left from the last pause
-		runtimeFatal("lxr: collection work left between pauses on threads")
-	}
 	lxrDrain(0)
 	// (No verification here: the program's stores since the last pause are not counted yet. The check at
 	// the end of the pause holds with decrements pending: they only make counts too high.)
@@ -489,12 +485,11 @@ var lxrManual bool
 // ---- lazy decrements (design L3 section 2) --------------------------------------------------------
 
 var (
-	// On threads every decrement and trace runs with the world stopped (design L2-rc-threads s0): a slice
-	// would run beside the other threads.
-	lxrLazy        = !immixThreads  // leave a paced pause's decrements to slices
+	// On threads slices run beside the other threads (design L3-threads-concurrent, T-070).
+	lxrLazy        = true           // leave a paced pause's decrements to slices
 	lxrSliceBudget = int64(100_000) // nanoseconds a slice may take
 	lxrTraceSlice  = int64(1)       // a slice that also traces may take this many budgets (1, 3, 10 measured: no gain)
-	lxrSliced      = !immixThreads  // backup traces in slices (design L3 s3); false: stop the world
+	lxrSliced      = true           // backup traces in slices (design L3 s3); false: stop the world
 	lxrPending     lxrList          // decrements not yet applied
 
 	// what the slices since the last pause did (reported by the stats build)

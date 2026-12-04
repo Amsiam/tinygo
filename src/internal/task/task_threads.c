@@ -61,6 +61,7 @@ static int lxr_no_rewind; // TINYGO_LXR_NO_REWIND=1: the planted bug of the T-06
 int tinygo_lxr_no_ranges;  // TINYGO_LXR_NO_RANGES=1: collections ignore bulk ranges (planted bug, T-068)
 int tinygo_lxr_no_nostop;  // TINYGO_LXR_NO_NOSTOP=1: the allocator's no-stop sections are ignored (T-069)
 int tinygo_lxr_no_carry;   // TINYGO_LXR_NO_CARRY=1: pauses ignore carried log entries (T-069)
+int tinygo_lxr_plant;      // TINYGO_LXR_PLANT=n: one numbered planted bug of the T-070 tests
 
 static int lxr_window_cmp(const void *a, const void *b) {
     uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
@@ -120,6 +121,8 @@ void tinygo_task_init(void *mainTask, pthread_t *thread, int *numCPU, void *cont
     tinygo_lxr_no_nostop = nn != NULL && nn[0] == '1';
     const char *nc = getenv("TINYGO_LXR_NO_CARRY");
     tinygo_lxr_no_carry = nc != NULL && nc[0] == '1';
+    const char *np = getenv("TINYGO_LXR_PLANT");
+    tinygo_lxr_plant = np != NULL ? atoi(np) : 0;
     lxr_windows_sort();
     act.sa_sigaction = tinygo_task_gc_pause_info;
     act.sa_flags = SA_RESTART | SA_SIGINFO;

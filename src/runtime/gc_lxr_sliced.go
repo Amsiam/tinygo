@@ -70,9 +70,53 @@ func lxrTReach(obj, kind uintptr) {
 }
 
 func lxrTReachValue(slot, value uintptr) {
-	if obj, kind := lxrFind(value); obj != 0 {
+	find := lxrFindCounted
+	if lxrPlant() == 4 {
+		find = lxrFind
+	}
+	if obj, kind := find(value); obj != 0 {
 		lxrTReach(obj, kind)
 	}
+}
+
+// lxrFindCounted is lxrFind for a slice, which on threads runs beside other threads: it returns the
+// counted object containing addr, and reads an object's header only once its count says the object is
+// counted. Another thread may be clearing and filling a hole at that moment, under a stale start bit; a
+// hole's counts are all zero (design L3-threads-concurrent, review finding 2).
+func lxrFindCounted(addr uintptr) (obj, kind uintptr) {
+	off := addr - immixBase
+	if off >= immixTop<<immixBlockShift {
+		return 0, 0
+	}
+	blk := off >> immixBlockShift
+	switch e := immixEntry(blk); e.state {
+	case immixBlockImmix:
+		g := off >> immixGranuleShift
+		first := blk << (immixBlockShift - immixGranuleShift)
+		for {
+			if v := lxrStartKind(g); v != 0 {
+				obj = immixBase + g<<immixGranuleShift
+				if lxrRCGet(obj) == 0 || addr >= obj+immixObjTotal(obj, v) {
+					return 0, 0
+				}
+				return obj, v
+			}
+			if g == first {
+				return 0, 0
+			}
+			g--
+		}
+	case immixBlockLosHead:
+		obj = immixBlockAddr(blk)
+	case immixBlockLosTail:
+		obj = immixBlockAddr(blk - uintptr(e.aux))
+	default:
+		return 0, 0
+	}
+	if lxrRCGet(obj) == 0 {
+		return 0, 0
+	}
+	return obj, immixKindLarge
 }
 
 // lxrTStart takes the snapshot: the roots of the pause that just ended.
@@ -270,6 +314,7 @@ func lxrTAbandon() {
 		lxrTFinishAll()
 	}
 	lxrTPhase = lxrTOff
+	lxrTPauses = 0 // or every later pause would see a stalled trace and trace the whole heap again
 	for {
 		if _, ok := lxrTWork.pop(); !ok {
 			break

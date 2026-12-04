@@ -13,3 +13,5 @@ func lxrBulkCovers(addr uintptr) bool { return false }
 func lxrBulkAny() bool { return false }
 
 func lxrPlantedNoCarry() bool { return false }
+
+func lxrPlant() int { return 0 }
