@@ -158,13 +158,16 @@ func Optimize(mod llvm.Module, config *compileopts.Config) []error {
 	// Second half of the write barrier for check and full: the inline fast path, now that heap-to-stack
 	// has decided which slots are in stack objects (see ExpandWriteBarriers).
 	if mode := config.GCBarrier(); mode == "check" || mode == "full" {
-		stats, err := ExpandWriteBarriers(mod, mode)
+		// Restartable windows (T-060) where threads can be stopped inside a barrier; TINYGO_LXR_WINDOWS=0
+		// leaves them out, for measuring what they cost (the result is then unsound on threads).
+		windows := config.GC() == "lxr" && config.Scheduler() == "threads" && config.GOOS() == "linux" && config.GOARCH() == "amd64" && os.Getenv("TINYGO_LXR_WINDOWS") != "0"
+		stats, err := ExpandWriteBarriers(mod, mode, windows)
 		keepWriteBarrierEntryPoints(mod, mode, llvm.InternalLinkage)
 		if err != nil {
 			return []error{err}
 		}
 		if config.Options.PrintGCBarrierStats {
-			fmt.Fprintf(os.Stderr, "barrier fast paths %d; dropped late: stack %d, global %d\n", stats.Stores, stats.SkippedStack, stats.SkippedGlobl)
+			fmt.Fprintf(os.Stderr, "barrier fast paths %d; dropped late: stack %d, global %d; restartable windows %d, fast paths without one %d\n", stats.Stores, stats.SkippedStack, stats.SkippedGlobl, stats.Windows, stats.Unwindowed)
 		}
 	}
 

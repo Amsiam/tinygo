@@ -45,6 +45,35 @@ struct state_pass {
 // Handle the GC pause in Go.
 void tinygo_task_gc_pause(int sig);
 
+#if defined(__linux__) && defined(__x86_64__)
+#include <stdlib.h>
+#include <ucontext.h>
+
+// Restartable barrier windows of -gc=lxr (design L2-threads-windows, T-060): the compiler emits each
+// pointer store into the heap as one asm block that tests the slot's unlog bit and stores only if it is
+// clear, and records the block's [start, end) here. A thread stopped after the test and before the store
+// would store after the pause re-armed the bit, unlogged; it is moved back to the test instead. Every
+// register the block reads is an input it never writes, so running the test again is safe. The section is
+// absent in other builds (weak symbols, null).
+extern uintptr_t __start_lxr_windows[] __attribute__((weak));
+extern uintptr_t __stop_lxr_windows[] __attribute__((weak));
+static int lxr_no_rewind; // TINYGO_LXR_NO_REWIND=1: the planted bug of the T-060 stress test
+
+static void tinygo_task_gc_pause_info(int sig, siginfo_t *info, void *context) {
+    ucontext_t *uc = context;
+    uintptr_t pc = uc->uc_mcontext.gregs[REG_RIP];
+    if (!lxr_no_rewind) {
+        for (uintptr_t *w = __start_lxr_windows; w < __stop_lxr_windows; w += 2) {
+            if (pc > w[0] && pc < w[1]) {
+                uc->uc_mcontext.gregs[REG_RIP] = w[0];
+                break;
+            }
+        }
+    }
+    tinygo_task_gc_pause(sig);
+}
+#endif
+
 // Initialize the main thread.
 void tinygo_task_init(void *mainTask, pthread_t *thread, int *numCPU, void *context) {
     // Make sure the current task pointer is set correctly for the main
@@ -57,8 +86,15 @@ void tinygo_task_init(void *mainTask, pthread_t *thread, int *numCPU, void *cont
     // Register the "GC pause" signal for the entire process.
     // Using pthread_kill, we can still send the signal to a specific thread.
     struct sigaction act = { 0 };
+#if defined(__linux__) && defined(__x86_64__)
+    const char *nr = getenv("TINYGO_LXR_NO_REWIND");
+    lxr_no_rewind = nr != NULL && nr[0] == '1';
+    act.sa_sigaction = tinygo_task_gc_pause_info;
+    act.sa_flags = SA_RESTART | SA_SIGINFO;
+#else
     act.sa_handler = tinygo_task_gc_pause;
     act.sa_flags = SA_RESTART;
+#endif
     sigaction(taskPauseSignal, &act, NULL);
 
     // Obtain the number of CPUs available on program start (for NumCPU).

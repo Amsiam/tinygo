@@ -101,6 +101,9 @@ func lxrLockLogs() {
 // lxrApplyEntry arms each logged slot again, and under reference counting applies its increment and
 // notes its decrement.
 func lxrFlushLogs() {
+	if lxrWatchN != 0 {
+		lxrWatchCheck()
+	}
 	for th := immixRegistry; th != nil; th = th.next {
 		for p := th.log.full; p != 0; {
 			c := (*lxrChunk)(unsafe.Pointer(p))
@@ -143,3 +146,51 @@ func lxrTestCapture(buf unsafe.Pointer, entries uintptr) {
 }
 
 func lxrTestCaptured() uintptr { return lxrCaptureLen }
+
+// A test of the barrier-to-store window (T-060, bench/tests/lxrwindow) watches n armed slots from slots
+// on; seen holds the value each had when the previous collection ended its epoch. At every collection,
+// with the world stopped and before the logs are flushed, a slot whose bit is still set was not logged
+// in the epoch, so it must still hold that value: a different one was stored without a log entry (a
+// lost update). Every value is then recorded again: the flush arms each logged slot.
+var lxrWatchSlots, lxrWatchSeen, lxrWatchN, lxrWatchLost, lxrWatchChecks uintptr
+
+func lxrTestWatch(slots, seen unsafe.Pointer, n uintptr) {
+	gcLock.Lock()
+	lxrWatchSlots, lxrWatchSeen, lxrWatchN = uintptr(slots), uintptr(seen), n
+	lxrWatchRecord()
+	gcLock.Unlock()
+}
+
+func lxrTestWatchResult() (checks, lost uintptr) { return lxrWatchChecks, lxrWatchLost }
+
+func lxrWatchRecord() {
+	for i := uintptr(0); i < lxrWatchN; i++ {
+		*(*uintptr)(unsafe.Pointer(lxrWatchSeen + i*8)) = *(*uintptr)(unsafe.Pointer(lxrWatchSlots + i*8))
+	}
+}
+
+func lxrWatchCheck() {
+	for i := uintptr(0); i < lxrWatchN; i++ {
+		slot := lxrWatchSlots + i*8
+		if lxrBitGet(&lxrUnlog, slot) && *(*uintptr)(unsafe.Pointer(slot)) != *(*uintptr)(unsafe.Pointer(lxrWatchSeen + i*8)) {
+			lxrWatchLost++
+		}
+	}
+	// A lost store that a later store logged: the logged value from before the epoch's first store is
+	// not the one the slot held when the epoch began. (A slot is logged at most once in an epoch: its bit
+	// is only armed again by the flush.)
+	for th := immixRegistry; th != nil; th = th.next {
+		for p := th.log.full; p != 0; p = (*lxrChunk)(unsafe.Pointer(p)).next {
+			c := (*lxrChunk)(unsafe.Pointer(p))
+			for j := uintptr(0); j < c.n; j++ {
+				e := c.entries[j]
+				if i := (e.slot&^1 - lxrWatchSlots) / 8; e.slot&^1 >= lxrWatchSlots && i < lxrWatchN &&
+					e.old != *(*uintptr)(unsafe.Pointer(lxrWatchSeen + i*8)) {
+					lxrWatchLost++
+				}
+			}
+		}
+	}
+	lxrWatchChecks++
+	lxrWatchRecord()
+}

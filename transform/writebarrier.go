@@ -2,6 +2,7 @@ package transform
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/tinygo-org/tinygo/compiler/llvmutil"
@@ -55,6 +56,9 @@ type WriteBarrierStats struct {
 	SkippedInit  int // of those, the ones left without a barrier (only with skipInit)
 	UntypedBulk  int // llvm.memcpy/memmove/memset calls without the tag: not instrumented
 	RuntimeBulk  int // calls of runtime.memcpy, memmove, memzero: untyped, not instrumented
+	// ExpandWriteBarriers with restartable windows (-gc=lxr on threads, T-060):
+	Windows    int // fast paths emitted as a restartable test-and-store window
+	Unwindowed int // fast paths left as plain IR: the store is not the next instruction or not one pointer
 }
 
 // Total is the number of barrier call sites inserted.
@@ -370,7 +374,7 @@ func pointerOffsets(td llvm.TargetData, t llvm.Type, base uint64, out *[]uint64)
 // it is set. Doing this late has two reasons. The test takes the address of the slot as an integer, which
 // counts as a capture and would stop TinyGo from moving allocations to the stack (measured: 20 to 40% more
 // heap allocations); and a call whose slot turned out to be in a stack object can simply be dropped.
-func ExpandWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error) {
+func ExpandWriteBarriers(mod llvm.Module, mode string, windows bool) (WriteBarrierStats, error) {
 	var stats WriteBarrierStats
 	barrier := mod.NamedFunction(writeBarrierFunc)
 	slow := mod.NamedFunction(writeBarrierSlowFunc)
@@ -395,6 +399,98 @@ func ExpandWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error
 		mask = uint64(tableType.ArrayLength() - 1)
 	}
 	one8, seven := llvm.ConstInt(i8, 1, false), llvm.ConstInt(uintptrType, 7, false)
+	// expandWindow replaces the barrier call c and the store st that follows it by a range check, a plain
+	// store outside the heap, and in the heap the restartable window of design L2-threads-windows s3: one
+	// asm block tests the bit and stores only if it is clear, and reports whether it skipped the store; the
+	// slow path runs and the block is tried again until it stores. The block's address range goes into
+	// section lxr_windows, which the stop-signal handler rewinds a stopped thread to the start of.
+	i32 := ctx.Int32Type()
+	windowType := llvm.FunctionType(i32, []llvm.Type{ptrType, i8, ptrType, ptrType}, false)
+	window := llvm.InlineAsm(windowType,
+		"1: testb $2, ($1)\n\tjnz 2f\n\tmovq $4, ($3)\n2:\n\t.pushsection lxr_windows,\"awR\"\n\t.quad 1b, 2b\n\t.popsection",
+		"={@ccnz},r,r,r,r,~{memory},~{dirflag},~{fpsr},~{flags}", true, false, llvm.InlineAsmDialectATT, false)
+	setLoc := func(inst, from llvm.Value) {
+		if loc := from.InstructionDebugLoc(); loc.C != nil {
+			inst.InstructionSetDebugLoc(loc)
+		}
+	}
+	expandWindow := func(st llvm.Value) {
+		fn := st.InstructionParent().Parent()
+		oldBlock := st.InstructionParent()
+		builder.SetInsertPointBefore(st)
+		addr := builder.CreatePtrToInt(st.Operand(1), uintptrType, "")
+		off := builder.CreateSub(addr, builder.CreateLoad(uintptrType, lxrStart, ""), "wb.off")
+		inHeap := builder.CreateICmp(llvm.IntULT, off, builder.CreateLoad(uintptrType, lxrSpan, ""), "wb.inheap")
+		heapBlock := ctx.AddBasicBlock(fn, "wb.heap")
+		plainBlock := ctx.AddBasicBlock(fn, "wb.plain")
+		loopBlock := ctx.AddBasicBlock(fn, "wb.window")
+		slowBlock := ctx.AddBasicBlock(fn, "wb.slow")
+		cont := llvmutil.SplitBasicBlock(builder, inHeap, heapBlock, "wb.cont")
+		builder.SetInsertPointAtEnd(oldBlock)
+		builder.CreateCondBr(inHeap, heapBlock, plainBlock)
+		// read again after the split, which may have replaced PHI nodes
+		slot, val := st.Operand(1), st.Operand(0)
+		builder.SetInsertPointAtEnd(plainBlock)
+		ps := builder.CreateStore(val, slot)
+		ps.SetAlignment(st.Alignment())
+		setLoc(ps, st)
+		builder.CreateBr(cont)
+		builder.SetInsertPointAtEnd(heapBlock)
+		base := builder.CreateLoad(uintptrType, lxrTable, "")
+		byteAddr := builder.CreateIntToPtr(builder.CreateAdd(base, builder.CreateLShr(off, llvm.ConstInt(uintptrType, 6, false), ""), "wb.byte"), ptrType, "")
+		bit := builder.CreateTrunc(builder.CreateAnd(builder.CreateLShr(off, llvm.ConstInt(uintptrType, 3, false), ""), seven, ""), i8, "")
+		mask := builder.CreateShl(one8, bit, "wb.mask")
+		builder.CreateBr(loopBlock)
+		builder.SetInsertPointAtEnd(loopBlock)
+		skipped := builder.CreateCall(windowType, window, []llvm.Value{byteAddr, mask, slot, val}, "wb.skipped")
+		setLoc(skipped, st)
+		builder.CreateCondBr(builder.CreateICmp(llvm.IntNE, skipped, llvm.ConstInt(i32, 0, false), ""), slowBlock, cont)
+		builder.SetInsertPointAtEnd(slowBlock)
+		sc := builder.CreateCall(slow.GlobalValueType(), slow, []llvm.Value{slot, llvm.Undef(ptrType)}, "")
+		sc.SetInstructionCallConv(slow.FunctionCallConv())
+		setLoc(sc, st)
+		builder.CreateBr(loopBlock)
+		st.EraseFromParentAsInstruction()
+	}
+	// splitStore replaces an aggregate store by one store per scalar part, and returns the parts that store
+	// a pointer (each then gets its own window; parts that never point into the heap fail its range check).
+	splitStore := func(st llvm.Value) []llvm.Value {
+		var ptrs []llvm.Value
+		dest, align := st.Operand(1), uint64(st.Alignment())
+		builder.SetInsertPointBefore(st)
+		var walk func(v llvm.Value, t llvm.Type, off uint64)
+		walk = func(v llvm.Value, t llvm.Type, off uint64) {
+			switch t.TypeKind() {
+			case llvm.StructTypeKind:
+				for i, et := range t.StructElementTypes() {
+					walk(builder.CreateExtractValue(v, i, ""), et, off+td.ElementOffset(t, i))
+				}
+			case llvm.ArrayTypeKind:
+				et, size := t.ElementType(), td.TypeAllocSize(t.ElementType())
+				for i := 0; i < t.ArrayLength(); i++ {
+					walk(builder.CreateExtractValue(v, i, ""), et, off+uint64(i)*size)
+				}
+			default:
+				a := align
+				for a > 1 && off%a != 0 {
+					a /= 2
+				}
+				addr := dest
+				if off != 0 {
+					addr = builder.CreateInBoundsGEP(i8, dest, []llvm.Value{llvm.ConstInt(ctx.Int64Type(), off, false)}, "")
+				}
+				part := builder.CreateStore(v, addr)
+				part.SetAlignment(int(a))
+				setLoc(part, st)
+				if t.TypeKind() == llvm.PointerTypeKind {
+					ptrs = append(ptrs, part)
+				}
+			}
+		}
+		walk(st.Operand(0), st.Operand(0).Type(), 0)
+		st.EraseFromParentAsInstruction()
+		return ptrs
+	}
 	// testBit branches from the end of the current block to slowBlock when bit number n&7 of the byte at
 	// addr is set, and to cont otherwise.
 	testBit := func(addr, n llvm.Value) llvm.Value {
@@ -402,6 +498,48 @@ func ExpandWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error
 		bit := builder.CreateTrunc(builder.CreateAnd(n, seven, ""), i8, "")
 		set := builder.CreateAnd(bits, builder.CreateShl(one8, bit, ""), "")
 		return builder.CreateICmp(llvm.IntNE, set, llvm.ConstInt(i8, 0, false), "wb.unlogged")
+	}
+
+	if exact && windows {
+		// Find the store each heap barrier stands for, give every pointer it stores a window and drop the
+		// barrier call; barriers whose store is not found keep the plain fast path below (counted).
+		var scalars, aggregates []llvm.Value
+		seen := map[llvm.Value]bool{}
+		for _, c := range getUses(barrier) {
+			if c.IsACallInst().IsNil() || c.CalledValue() != barrier || c.OperandsCount() < 3 {
+				continue
+			}
+			if k := classifyDest(c.Operand(0), c); k == destStack || k == destGlobal {
+				continue
+			}
+			st, aggregate := barrierStore(td, c, c.Operand(0))
+			if st.IsNil() {
+				if os.Getenv("TINYGO_WB_DEBUG") != "" { // which barrier found no store, and what stopped the search
+					fmt.Fprintf(os.Stderr, "no window in %s: slot %s\n", c.InstructionParent().Parent().Name(), strings.TrimSpace(c.Operand(0).String()))
+					for i, n := 0, llvm.NextInstruction(c); i < 12 && !n.IsNil(); i, n = i+1, llvm.NextInstruction(n) {
+						fmt.Fprintf(os.Stderr, "    %s\n", strings.TrimSpace(n.String()))
+					}
+				}
+				continue
+			}
+			if !seen[st] {
+				seen[st] = true
+				if aggregate {
+					aggregates = append(aggregates, st)
+				} else {
+					scalars = append(scalars, st)
+				}
+			}
+			c.EraseFromParentAsInstruction()
+		}
+		for _, st := range aggregates {
+			scalars = append(scalars, splitStore(st)...)
+		}
+		for _, st := range scalars {
+			expandWindow(st)
+			stats.Windows++
+			stats.Stores++
+		}
 	}
 
 	for _, c := range getUses(barrier) {
@@ -422,6 +560,9 @@ func ExpandWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error
 			stats.SkippedGlobl++
 			c.EraseFromParentAsInstruction()
 			continue
+		}
+		if exact && windows {
+			stats.Unwindowed++
 		}
 		builder.SetInsertPointBefore(c)
 		oldBlock := c.InstructionParent()
@@ -468,6 +609,112 @@ func ExpandWriteBarriers(mod llvm.Module, mode string) (WriteBarrierStats, error
 		stats.Stores++ // here: inline fast paths emitted
 	}
 	return stats, nil
+}
+
+// barrierStore finds the store that barrier call c was put before. The pass inserted c right before a
+// store into slot, but LLVM's early passes may have split an aggregate store into its words and reordered
+// them, or put address arithmetic in between. So it looks further in c's block, passing only instructions
+// that cannot write slot: arithmetic, loads, other barrier calls, and stores into words of the same object
+// that provably do not overlap slot. It returns an ordinary (not atomic or volatile) store of one pointer
+// into slot, or of an aggregate that covers slot (aggregate is then true), or nil: a call, an atomic, a
+// store it cannot tell apart from slot, or the end of the block stops the search.
+func barrierStore(td llvm.TargetData, c, slot llvm.Value) (st llvm.Value, aggregate bool) {
+	sBase, sOff, sOK := constOffset(td, slot)
+	for inst := llvm.NextInstruction(c); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+		switch inst.InstructionOpcode() {
+		case llvm.GetElementPtr, llvm.ExtractValue, llvm.InsertValue, llvm.BitCast, llvm.PtrToInt, llvm.IntToPtr,
+			llvm.Trunc, llvm.ZExt, llvm.SExt, llvm.Add, llvm.Sub, llvm.Mul, llvm.And, llvm.Or, llvm.Xor, llvm.Shl,
+			llvm.LShr, llvm.AShr, llvm.ICmp, llvm.Select:
+			continue
+		case llvm.Load:
+			if inst.IsVolatile() || inst.Ordering() != llvm.AtomicOrderingNotAtomic {
+				return llvm.Value{}, false
+			}
+			continue
+		case llvm.Call:
+			if callee := inst.CalledValue(); callee == c.CalledValue() || strings.HasPrefix(callee.Name(), "llvm.dbg.") {
+				continue // the barrier of another word of the same store, or debug information
+			}
+			return llvm.Value{}, false
+		case llvm.Store:
+			if inst.IsVolatile() || inst.Ordering() != llvm.AtomicOrderingNotAtomic {
+				return llvm.Value{}, false
+			}
+			val, dest := inst.Operand(0), inst.Operand(1)
+			kind := val.Type().TypeKind()
+			agg := kind == llvm.StructTypeKind || kind == llvm.ArrayTypeKind
+			if dest == slot {
+				if kind == llvm.PointerTypeKind || agg {
+					return inst, agg
+				}
+				return llvm.Value{}, false
+			}
+			dBase, dOff, dOK := constOffset(td, dest)
+			if !sOK || !dOK || dBase != sBase {
+				return llvm.Value{}, false // may be slot under another name
+			}
+			size := int64(td.TypeAllocSize(val.Type()))
+			if sOff+8 <= dOff || dOff+size <= sOff {
+				continue // another word of the same object
+			}
+			if dOff == sOff && kind == llvm.PointerTypeKind {
+				return inst, false // slot under another name
+			}
+			if agg {
+				return inst, true
+			}
+			return llvm.Value{}, false
+		default:
+			return llvm.Value{}, false
+		}
+	}
+	return llvm.Value{}, false
+}
+
+// addrBase is the part of an address that is not a constant offset: a pointer, or a pointer indexed by a
+// variable element number (data[i] of a slice).
+type addrBase struct {
+	ptr, index llvm.Value
+	elem       llvm.Type
+}
+
+// constOffset splits an address into a base and a constant byte offset, through getelementptrs whose
+// indices are constants, except that the first index of the innermost one may be a variable.
+func constOffset(td llvm.TargetData, v llvm.Value) (base addrBase, off int64, ok bool) {
+	for !v.IsAGetElementPtrInst().IsNil() || (v.IsAConstantExpr().C != nil && v.Opcode() == llvm.GetElementPtr) {
+		t := v.GEPSourceElementType()
+		var index llvm.Value
+		for i := 1; i < v.OperandsCount(); i++ {
+			idx := v.Operand(i)
+			if idx.IsAConstantInt().IsNil() {
+				if i != 1 {
+					return base, 0, false
+				}
+				index = idx
+				continue
+			}
+			n := idx.SExtValue()
+			if i == 1 {
+				off += n * int64(td.TypeAllocSize(t))
+				continue
+			}
+			switch t.TypeKind() {
+			case llvm.StructTypeKind:
+				off += int64(td.ElementOffset(t, int(n)))
+				t = t.StructElementTypes()[n]
+			case llvm.ArrayTypeKind:
+				t = t.ElementType()
+				off += n * int64(td.TypeAllocSize(t))
+			default:
+				return base, 0, false
+			}
+		}
+		if !index.IsNil() {
+			return addrBase{v.Operand(0), index, v.GEPSourceElementType()}, off, true
+		}
+		v = v.Operand(0)
+	}
+	return addrBase{ptr: v}, off, true
 }
 
 // CountWriteBarrierSites counts the barrier sites left in the module once dead code is gone: the calls of

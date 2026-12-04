@@ -33,10 +33,55 @@ func TestInsertWriteBarriersCheck(t *testing.T) {
 		if _, err := transform.InsertWriteBarriers(mod, "check", false); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := transform.ExpandWriteBarriers(mod, "check"); err != nil {
+		if _, err := transform.ExpandWriteBarriers(mod, "check", false); err != nil {
 			t.Fatal(err)
 		}
 	})
+}
+
+// TestExpandWriteBarrierWindows checks which barriers ExpandWriteBarriers turns into restartable windows
+// (T-060): only those whose store it can find with nothing in between that might write the slot.
+func TestExpandWriteBarrierWindows(t *testing.T) {
+	t.Parallel()
+	ctx := llvm.NewContext()
+	defer ctx.Dispose()
+	buf, err := llvm.NewMemoryBufferFromFile("testdata/writebarrier-windows.ll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := ctx.ParseIR(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mod.Dispose()
+	stats, err := transform.ExpandWriteBarriers(mod, "full", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatalf("invalid IR after expansion: %v", err)
+	}
+	// adjacent 1, split 1, aggregate 2 (both words of the interface); call, alias and atomic keep the plain
+	// fast path
+	if stats.Windows != 4 || stats.Unwindowed != 3 {
+		t.Errorf("windows %d, without %d; want 4 and 3", stats.Windows, stats.Unwindowed)
+	}
+	asm := 0
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+				if !inst.IsACallInst().IsNil() && !inst.CalledValue().IsAInlineAsm().IsNil() {
+					asm++
+				}
+				if !inst.IsAStoreInst().IsNil() && fn.Name() == "aggregate" && inst.Operand(0).Type().TypeKind() == llvm.StructTypeKind {
+					t.Errorf("the aggregate store was not split")
+				}
+			}
+		}
+	}
+	if asm != 4 {
+		t.Errorf("%d window blocks in the module, want 4", asm)
+	}
 }
 
 // TestWriteBarrierStats checks the counts the pass reports, independently of how the IR is printed.
