@@ -290,9 +290,45 @@ func lxrBroken(what string, slot, value uintptr) {
 	runtimeFatal("lxr: reference counts are wrong")
 }
 
+// The running goroutine's stack (design L3-stack-trim, T-067). Words below its stack pointer belong to
+// dead frames, whose stale words would keep garbage alive (T-066). In a pause it is scanned once, from the
+// stack pointer at which tinygo_scanCurrentStack pushed the callee-saved registers (lxrScanRunningStack,
+// from gcMarkReachable); every later scan of conservative objects in the same pause skips it
+// (lxrRunningStack), because by then the collector's own calls have overwritten the pushed registers.
+// Between pauses the sliced trace trims it at the current stack pointer instead (lxrLiveRange).
+
+// lxrRunningStack reports whether [payload, payload+n) is the stack the collector is running on.
+func lxrRunningStack(payload, n uintptr) bool {
+	sp := getCurrentStackPointer()
+	return payload <= sp && sp < payload+n
+}
+
+// lxrLiveRange trims the running goroutine's stack to the part above the current stack pointer. Only for
+// scans between pauses, where no registers were pushed.
+func lxrLiveRange(payload, n uintptr) (uintptr, uintptr) {
+	if lxrRunningStack(payload, n) {
+		sp := getCurrentStackPointer() &^ 7
+		return sp, payload + n - sp
+	}
+	return payload, n
+}
+
+// lxrScanRunningStack scans the live part of the running goroutine's stack from sp, where
+// tinygo_scanCurrentStack has pushed the callee-saved registers. Called by gcMarkReachable in the phase
+// of the scan that called it.
+func lxrScanRunningStack(sp uintptr) {
+	if obj, kind := immixResolve(sp); obj != 0 {
+		_, payload, n := lxrPayload(obj, kind)
+		markRoots(sp, payload+n)
+	}
+}
+
 // lxrScanConservative counts, as roots, everything a live object without a precise layout refers to.
 func lxrScanConservative(obj, kind uintptr) {
 	_, payload, n := lxrPayload(obj, kind)
+	if lxrRunningStack(payload, n) {
+		return // scanned at the register push (lxrScanRunningStack)
+	}
 	lxrPhase = lxrPhaseRoot
 	markRoots(payload, payload+n)
 }

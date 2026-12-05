@@ -126,7 +126,9 @@ func lxrBackupTrace() {
 		lay, payload, n := lxrPayload(e&^(immixGranule-1), e&(immixGranule-1))
 		if lay == uintptr(gclayout.Conservative) {
 			lxrPhase = lxrPhaseTraceRoot
-			markRoots(payload, payload+n)
+			if !lxrRunningStack(payload, n) { // the running stack: scanned at the register push
+				markRoots(payload, payload+n)
+			}
 		} else if !gcLayout(lay).pointerFree() {
 			lxrPhase = lxrPhaseTraceSlot
 			gcLayout(lay).scan(payload, n)

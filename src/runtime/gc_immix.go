@@ -806,8 +806,11 @@ func scanConservative(addr, len uintptr) {
 }
 
 // markCurrentGoroutineStack is called under the tasks scheduler for the stack of the running
-// goroutine: the whole stack object is scanned conservatively.
+// goroutine. Under reference counting its live part is scanned now, while tinygo_scanCurrentStack has the
+// registers pushed at sp, and later scans in the pause skip it (lxrRunningStack, T-067). Otherwise the
+// whole stack object is scanned conservatively once marked.
 func markCurrentGoroutineStack(sp uintptr) {
+	lxrScanRunningStack(sp)
 	markRoot(0, sp)
 }
 

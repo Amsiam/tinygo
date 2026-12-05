@@ -195,6 +195,9 @@ func lxrTBeginScan(obj, kind uintptr) {
 	if lay == 0 || (lay != uintptr(gclayout.Conservative) && gcLayout(lay).pointerFree()) {
 		return
 	}
+	if lay == uintptr(gclayout.Conservative) {
+		payload, n = lxrLiveRange(payload, n)
+	}
 	lxrTScan = lxrKillState{obj, kind, lay, payload, n, lxrChunkBytes(lay), false}
 }
 

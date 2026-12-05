@@ -18,7 +18,7 @@ import (
 
 var lxrToCheck lxrList
 
-var lxrVerifyStaleWords uint64 // see lxrVerifyWord; printed at exit by tests through lxrTestStaleWords
+var lxrVerifyStaleWords uint64 // see lxrVerifyWord; printed as LXRSTALE when it grows
 
 func lxrVerifyWord(slot, value uintptr) {
 	obj, kind := immixResolve(value)
@@ -71,7 +71,17 @@ func lxrVerifyWord(slot, value uintptr) {
 
 var lxrSlotChecked bool // the words being visited are slots of a precise layout
 
+// lxrVerify prints LXRSTALE when the pass counted new stale words. No defer: a deferred closure in
+// the collector hung the program (T-067).
 func lxrVerify() {
+	stale := lxrVerifyStaleWords
+	lxrVerifyPass()
+	if lxrVerifyStaleWords != stale {
+		println("LXRSTALE", lxrVerifyStaleWords)
+	}
+}
+
+func lxrVerifyPass() {
 	memzero(unsafe.Pointer(immixMarks.base), immixTop<<(immixBlockShift-immixGranuleShift-3))
 	lxrPhase = lxrPhaseVerify
 	lxrSlotChecked = false // stacks and globals: not counted slot by slot
@@ -85,7 +95,9 @@ func lxrVerify() {
 		lay, payload, n := lxrPayload(obj, kind)
 		if lay == uintptr(gclayout.Conservative) {
 			lxrSlotChecked = false
-			markRoots(payload, payload+n)
+			if !lxrRunningStack(payload, n) { // the running stack: scanned at the register push
+				markRoots(payload, payload+n)
+			}
 		} else if lay != 0 && !gcLayout(lay).pointerFree() {
 			lxrSlotChecked = true
 			gcLayout(lay).scan(payload, n)
