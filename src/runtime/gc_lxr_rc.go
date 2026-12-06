@@ -44,6 +44,10 @@ var lxrPhase uint8
 // Counters of the work of the current pause (reported by the stats build).
 var lxrNPromoted, lxrNKilled uintptr
 
+// lxrNStuck counts the counting increments that made a count stuck, over the whole run (the backup
+// trace's recount is not included).
+var lxrNStuck uintptr
+
 // All lists live outside the collected heap.
 var (
 	lxrRootsNew, lxrRootsOld lxrList // objects the roots counted, this pause and the last one
@@ -131,7 +135,10 @@ func lxrTrailingLines(obj, kind uintptr, v uint8) {
 }
 
 func lxrInc(obj, kind uintptr) {
-	if lxrRCInc(obj) != 0 {
+	if old := lxrRCInc(obj); old != 0 {
+		if old == lxrRCStuck-1 {
+			lxrNStuck++ // only the trace can free it now (T-065)
+		}
 		return
 	}
 	// 0 to 1: the object is promoted
@@ -387,7 +394,7 @@ func lxrSweep() {
 		switch immixEntry(b).state {
 		case immixBlockImmix:
 			for l := uintptr(0); l < immixLinesPerBlock; l++ {
-				if *(*uint32)(unsafe.Pointer(lxrRC.base + (addr+l<<immixLineShift-immixBase)>>lxrRCShift)) != 0 {
+				if lxrLineCounted(addr + l<<immixLineShift) {
 					*(*uint8)(unsafe.Pointer(immixLines.base + b*immixLinesPerBlock + l)) = 1
 				}
 			}

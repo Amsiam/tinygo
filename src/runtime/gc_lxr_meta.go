@@ -5,7 +5,8 @@ package runtime
 // Side tables of the reference-counting collector (-gc=lxr, rung L2), reserved and committed with
 // the Immix heap. Design: docs/design/L2-rc-immix.md in the project repository, section 2.
 //
-//	RC table     2 bits per 16 B granule   count 0..3; 3 is stuck: it is never changed again
+//	RC table     2, 4 or 8 bits per 16 B   count 0..lxrRCStuck (3, 15 or 255; build tags lxr_rc4, lxr_rc8,
+//	             granule                   T-065); a stuck count is never changed again
 //	unlog bits   1 bit per 8 B word        1: the next store to this word must be logged
 //	counted bits 1 bit per 8 B word        1: the value in this word was counted (D-019)
 //	young lines  1 byte per 256 B line     not 0: handed to an allocator since the last pause (D-022)
@@ -17,13 +18,15 @@ package runtime
 import "unsafe"
 
 const (
-	lxrRCStuck = 3
+	lxrRCBits        = 1 << lxrRCLogBits   // lxrRCLogBits: gc_lxr_rcwidth*.go
+	lxrRCStuck       = 1<<lxrRCBits - 1    // 3, 15 or 255
+	lxrRCPerByteMask = 8>>lxrRCLogBits - 1 // counts per byte, minus one: 3, 1 or 0
 
 	// log2 of the heap bytes covered by one byte of each table
-	lxrRCShift    = immixGranuleShift + 2 // 4 counts per byte: 64 B
-	lxrBitShift   = 6                     // 8 words per byte: 64 B
-	lxrYoungShift = immixLineShift        // 256 B
-	lxrTMarkShift = immixGranuleShift + 3 // mark bits of the sliced trace, one per granule: 128 B
+	lxrRCShift    = immixGranuleShift + 3 - lxrRCLogBits // 64, 32 or 16 B
+	lxrBitShift   = 6                                    // 8 words per byte: 64 B
+	lxrYoungShift = immixLineShift                       // 256 B
+	lxrTMarkShift = immixGranuleShift + 3                // mark bits of the sliced trace, one per granule: 128 B
 )
 
 var lxrRC, lxrUnlog, lxrCounted, lxrYoung, lxrTMarks immixRegion
@@ -65,7 +68,7 @@ func lxrCommitMeta(n uintptr) {
 
 func lxrRCByte(addr uintptr) (p *uint8, shift uint8) {
 	off := addr - immixBase
-	return (*uint8)(unsafe.Pointer(lxrRC.base + off>>lxrRCShift)), uint8(off>>immixGranuleShift&3) * 2
+	return (*uint8)(unsafe.Pointer(lxrRC.base + off>>lxrRCShift)), uint8(off>>immixGranuleShift&lxrRCPerByteMask) << lxrRCLogBits
 }
 
 func lxrRCGet(addr uintptr) uint8 {
@@ -78,8 +81,8 @@ func lxrRCSet(addr uintptr, v uint8) {
 	*p = *p&^(lxrRCStuck<<s) | (v&lxrRCStuck)<<s
 }
 
-// lxrRCInc adds one to the count of the granule at addr and returns the count before. A count of 3
-// stays 3.
+// lxrRCInc adds one to the count of the granule at addr and returns the count before. A stuck count
+// stays stuck.
 func lxrRCInc(addr uintptr) uint8 {
 	p, s := lxrRCByte(addr)
 	old := *p >> s & lxrRCStuck
@@ -133,7 +136,7 @@ func lxrClearBits(table *immixRegion, start, end uintptr) {
 
 // lxrClearLines zeroes every table for the line-aligned heap range [start, end). Only while no
 // thread can store into the range. An unaligned range would silently clear too little, so it stops
-// the program. Clearing a huge range also touches its table pages (about 5% of its size).
+// the program. Clearing a huge range also touches its table pages (about 5 to 10% of its size, by count width).
 func lxrClearLines(start, end uintptr) {
 	if (start|end)&(immixLineSize-1) != 0 {
 		runtimeFatal("lxr: unaligned line range")
@@ -143,6 +146,17 @@ func lxrClearLines(start, end uintptr) {
 	memzero(unsafe.Pointer(lxrUnlog.base+off>>lxrBitShift), n>>lxrBitShift)
 	memzero(unsafe.Pointer(lxrCounted.base+off>>lxrBitShift), n>>lxrBitShift)
 	memzero(unsafe.Pointer(lxrYoung.base+off>>lxrYoungShift), n>>lxrYoungShift)
+}
+
+// lxrLineCounted reports whether any count in the line at addr (line aligned) is not zero: the line is
+// occupied. A line covers 4, 8 or 16 table bytes, by width (T-065).
+func lxrLineCounted(addr uintptr) bool {
+	p := lxrRC.base + (addr-immixBase)>>lxrRCShift
+	var v uint32
+	for i := uintptr(0); i < immixLineSize>>lxrRCShift; i += 4 {
+		v |= *(*uint32)(unsafe.Pointer(p + i))
+	}
+	return v != 0
 }
 
 func lxrLineYoung(addr uintptr) *uint8 {

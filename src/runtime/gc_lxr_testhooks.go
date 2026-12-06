@@ -36,3 +36,8 @@ func lxrTestThreadBytes() uintptr { return immixThreadTop }
 func lxrTestClearBits(t int, p unsafe.Pointer, n uintptr) {
 	lxrClearBits(lxrTestTable(t), uintptr(p), uintptr(p)+n)
 }
+
+// lxrTestRCStuck is the stuck count of this build's width (T-065).
+func lxrTestRCStuck() uint8 { return lxrRCStuck }
+
+func lxrTestLineCounted(p unsafe.Pointer) bool { return lxrLineCounted(uintptr(p)) }
