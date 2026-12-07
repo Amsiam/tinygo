@@ -117,23 +117,14 @@ func lxrBackupTrace() {
 
 	lxrPhase = lxrPhaseTraceRoot
 	gcMarkReachable()
-	for {
-		e, ok := lxrWork.pop()
-		if !ok {
-			break
-		}
-		lxrSeen.push(e)
-		lay, payload, n := lxrPayload(e&^(immixGranule-1), e&(immixGranule-1))
-		if lay == uintptr(gclayout.Conservative) {
-			lxrPhase = lxrPhaseTraceRoot
-			if !lxrRunningStack(payload, n) { // the running stack: scanned at the register push
-				markRoots(payload, payload+n)
-			}
-		} else if !gcLayout(lay).pointerFree() {
-			lxrPhase = lxrPhaseTraceSlot
-			gcLayout(lay).scan(payload, n)
-		}
-	}
+	lxrFinalizerRoots(true) // objects whose finalizer is due or running: what they use is not due yet
+	lxrBackupDrain()
+	// Finalizers (T-072): a registered object the roots did not reach is due. Then the whole table is a
+	// root like in every pause, so those objects and what they reach survive until the finalizer has run.
+	lxrFinalizerDetect()
+	lxrPhase = lxrPhaseTraceRoot
+	lxrFinalizerRoots(false)
+	lxrBackupDrain()
 
 	// Free what was not reached; the rest starts again from zero.
 	for b := uintptr(0); b < immixTop; b++ {
@@ -181,6 +172,27 @@ func lxrBackupTrace() {
 	}
 	lxrPhase = lxrPhaseOff
 	lxrLiveAfterTrace = immixLiveBytes
+}
+
+// lxrBackupDrain scans every object marked so far, and what they reach, in the trace's phases.
+func lxrBackupDrain() {
+	for {
+		e, ok := lxrWork.pop()
+		if !ok {
+			break
+		}
+		lxrSeen.push(e)
+		lay, payload, n := lxrPayload(e&^(immixGranule-1), e&(immixGranule-1))
+		if lay == uintptr(gclayout.Conservative) {
+			lxrPhase = lxrPhaseTraceRoot
+			if !lxrRunningStack(payload, n) { // the running stack: scanned at the register push
+				markRoots(payload, payload+n)
+			}
+		} else if !gcLayout(lay).pointerFree() {
+			lxrPhase = lxrPhaseTraceSlot
+			gcLayout(lay).scan(payload, n)
+		}
+	}
 }
 
 // lxrRetire deals with one object after the trace.

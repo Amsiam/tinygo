@@ -1,4 +1,4 @@
-//go:build gc.immix && !gc.lxr
+//go:build gc.immix && !(gc.lxr && gc.barrier.full && (scheduler.tasks || scheduler.none || scheduler.threads) && !lxr_trace)
 
 package runtime
 
@@ -11,8 +11,8 @@ package runtime
 // No ordering between finalizers and no cycle detection, as in the block collectors. Registered
 // objects are found by a walk of the list (no bitmap): registration costs O(registered).
 //
-// -gc=lxr does not use this file: reference counting frees objects in pauses and slices, outside any
-// trace (gc_lxr_finalizer.go).
+// Builds of -gc=lxr that count references do not use this file: they free objects in pauses and slices,
+// outside any trace (gc_lxr_finalizer.go). Those without counting (lxr_trace) trace like L0 and do.
 
 import (
 	"internal/reflectlite"

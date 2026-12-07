@@ -422,7 +422,8 @@ func lxrPause() {
 
 	memzero(unsafe.Pointer(immixMarks.base), immixTop<<(immixBlockShift-immixGranuleShift-3)) // lxrFirstRoot
 	lxrPhase = lxrPhaseRoot
-	gcMarkReachable() // stacks and globals
+	gcMarkReachable()        // stacks and globals
+	lxrFinalizerRoots(false) // objects with a finalizer: kept until a trace finds it due and it has run (T-072)
 	// live conservative objects are roots too; those promoted below are scanned as they are promoted
 	for {
 		e, ok := lxrConservative.pop()
