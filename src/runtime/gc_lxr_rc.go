@@ -475,9 +475,10 @@ func lxrPause() {
 	// a full heap or runtime.GC, or every trace when the sliced trace is off: trace now, stop the world
 	if lxrTPhase != lxrTOff {
 		lxrTPauses++
+		lxrTAlloc += uint64(immixAllocSince)
 	}
 	sync := lxrTraceWanted || (!lxrSliced && lxrTPhase == lxrTOff && lxrTraceDue()) ||
-		lxrTPauses > lxrTMaxPauses // a sliced trace that does not progress (review 2, finding 5)
+		lxrTStalled() // a sliced trace that does not progress (review 2, finding 5)
 	if sync || !lxrLazy {
 		lxrDrain(0)
 	}
@@ -521,10 +522,9 @@ func lxrPause() {
 	end := gcStatsNow()
 	gcStatsRecord(start, end, end)
 	lxrReportPause(start, tDrain, tRoots, tLogs, tPromote, tDecs, tTrace, end, lxrEntriesFlushed-entries)
+	lxrPace(lxrNPromoted)           // the next trigger: GOGC, survival and increments (gc_lxr_pace.go)
 	lxrNPromoted, lxrNKilled = 0, 0 // killed counts what slices freed since the last report too
 	gcNumGC++
-	immixAllocSince = 0
-	immixTrigger = immixNextTrigger()
 	immixMallocsAtGC = immixTotalMallocs()
 }
 

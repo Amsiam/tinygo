@@ -14,6 +14,12 @@ import "unsafe"
 //	                       not make room the program stops with "out of memory". Default, or 0: no limit
 //	                       beyond the address space that was reserved.
 //
+// The counting collector (-gc=lxr -gc-barrier=full) also reads, at its first pause (gc_lxr_pace.go):
+//
+//	TINYGO_LXR_PROMOTE=<k>|off  Pause when about k*1024 young objects are predicted to survive. Default off.
+//	TINYGO_LXR_LOGS=<k>|off     Pause when k*1024 slots are logged. Default off.
+//	TINYGO_LXR_MINPACE_MB=<n>   No pause from the survival trigger before n MiB are allocated. Default 1.
+//
 // GOGC means the same as in Go. TINYGO_GC_HEAP_MB is a hard limit where Go's GOMEMLIMIT is a soft one:
 // this collector has no CPU limiter, so a limit close to the live size makes it collect over and over.
 //

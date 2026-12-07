@@ -47,6 +47,10 @@ type lxrThreadLog struct {
 
 var lxrEntriesFlushed uint64
 
+// lxrLogsSincePause counts the log entries the threads may have filled since the last pause, a chunk
+// at a time; the pause resets it.
+var lxrLogsSincePause uint64
+
 //go:noinline
 func gcWriteBarrierSlow(slot unsafe.Pointer) {
 	addr := uintptr(slot)
@@ -84,6 +88,7 @@ func lxrPush(log *lxrThreadLog, slot, old uintptr) {
 		c = (*lxrChunk)(unsafe.Pointer(p))
 		c.next, c.n = log.full, 0
 		log.full = p
+		atomic.AddUint64(&lxrLogsSincePause, lxrChunkEntries) // the increment trigger (T-074), per chunk
 	}
 	c.entries[c.n] = lxrEntry{slot, old}
 	c.n++

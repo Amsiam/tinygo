@@ -39,6 +39,7 @@ var (
 	lxrTBlock     uintptr      // finishing: next block to look at
 	lxrTCondemned lxrList      // finishing: released, to be freed when all are released
 	lxrTPauses    uintptr      // pauses since the trace started
+	lxrTAlloc     uint64       // bytes allocated since the trace started, counted at pauses (lxrTStalled)
 	lxrNTraces    uintptr      // sliced traces completed
 	lxrNAbandoned uintptr      // sliced traces replaced by a stop-the-world one
 )
@@ -123,7 +124,7 @@ func lxrFindCounted(addr uintptr) (obj, kind uintptr) {
 func lxrTStart() {
 	memzero(unsafe.Pointer(lxrTMarks.base), immixTop<<(immixBlockShift-lxrTMarkShift))
 	lxrTPhase = lxrTMarking
-	lxrTPauses = 0
+	lxrTPauses, lxrTAlloc = 0, 0
 	if lxrTWork.top != 0 || lxrTScan.obj != 0 || lxrTCondemned.top != 0 {
 		runtimeFatal("lxr: sliced trace started with work left from the last one")
 	}
@@ -317,7 +318,7 @@ func lxrTAbandon() {
 		lxrTFinishAll()
 	}
 	lxrTPhase = lxrTOff
-	lxrTPauses = 0 // or every later pause would see a stalled trace and trace the whole heap again
+	lxrTPauses, lxrTAlloc = 0, 0 // or every later pause would see a stalled trace and trace the whole heap again
 	for {
 		if _, ok := lxrTWork.pop(); !ok {
 			break

@@ -11,6 +11,8 @@ var lxrPhase uint8
 
 func lxrPause() {}
 
+func lxrLogsDue() bool { return false }
+
 func lxrVisit(slot, value uintptr) {}
 
 func lxrHandOut(start, end uintptr) {}

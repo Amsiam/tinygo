@@ -575,7 +575,7 @@ func setHeapEnd(newHeapEnd uintptr) {}
 // immixMaybeCollect starts a collection when enough has been allocated, and reports whether it did.
 // Called with gcLock held.
 func immixMaybeCollect(extra uintptr) bool {
-	if immixAllocSince+extra >= immixTrigger {
+	if immixAllocSince+extra >= immixTrigger || lxrLogsDue() {
 		immixCollect()
 		// Under reference counting a paced pause may leave cyclic garbage: it does not count as the
 		// collection after which a full heap means out of memory (immixHeapFull then traces).
