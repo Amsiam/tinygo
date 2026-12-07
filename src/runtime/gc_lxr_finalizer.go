@@ -79,8 +79,9 @@ func SetFinalizer(obj interface{}, finalizer interface{}) {
 			gcLock.Unlock()
 			return // not on the heap (a global): never finalized, as in Go
 		}
-		// Encoded under the lock, after any allocation below: objPtr stays a live pointer across it
-		// (the caller may hold the object nowhere else; T-058).
+		// The caller may hold the object nowhere else, and the encoded address is no root. The order of
+		// the source does not keep objPtr live (the compiler may encode early and drop it); KeepAlive
+		// after the slot is filled does, across the chunk allocation and the waits for gcLock (T-073).
 		enc := encodeFinalizerPtr(uintptr(objPtr))
 		var free *finalizerSlot
 		for c := finalizerChunks; c != nil; c = c.next {
@@ -122,6 +123,7 @@ func SetFinalizer(obj interface{}, finalizer interface{}) {
 			spawn := !finalizerRunnerStarted
 			finalizerRunnerStarted = true
 			gcLock.Unlock()
+			KeepAlive(obj) // a root until it is in the table (see the encoding above)
 			if spawn {
 				spawnFinalizerRunner() // allocates: after the lock
 			}

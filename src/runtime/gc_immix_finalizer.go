@@ -81,10 +81,10 @@ func SetFinalizer(obj interface{}, finalizer interface{}) {
 		gcLock.Unlock()
 		return
 	}
-	// Allocate before gcLock (alloc takes it), and encode the address only afterwards: objPtr must stay a
-	// live pointer across the allocation. The caller may hold the object nowhere else, and a collection
-	// in this allocation would free it before it is registered (seen under stress on threads: a finalizer
-	// read a poisoned object, 1 run in about 100).
+	// The caller may hold the object nowhere else, and the encoded address is no root: obj must stay a live
+	// pointer until the entry is in the list, across the allocation below and the wait for gcLock (another
+	// thread may be collecting). The order of the source does not ensure it, since the compiler may
+	// compute the encoding early and drop the pointer; KeepAlive at the end does (T-073).
 	entry := &finalizerEntry{fn: finalizer}
 	enc := encodeFinalizerPtr(uintptr(objPtr))
 	entry.obj = enc
@@ -106,6 +106,7 @@ func SetFinalizer(obj interface{}, finalizer interface{}) {
 	spawn := !finalizerRunnerStarted
 	finalizerRunnerStarted = true
 	gcLock.Unlock()
+	KeepAlive(obj)
 	if spawn {
 		spawnFinalizerRunner() // allocates: after the lock
 	}
@@ -180,10 +181,10 @@ func drainFinalizers() {
 // dequeueFinalizer pops a pending entry. There is one consumer (the runner, or the inline drain of
 // scheduler.none), so a compare-and-swap needs no ABA guard: a failed swap means the scan pushed
 // entries meanwhile. The entry is published in finalizerRunning before it leaves the list, so every
-// collection keeps its object until drainFinalizers clears it after the finalizer. The pointer on this
-// thread's stack alone was not enough under stress on threads: a finalizer read a poisoned object or a
-// freed large child, about 1 run in 100, with the object registered and pending intact (checked); why
-// the stack scan missed it is not known.
+// collection keeps its object until drainFinalizers clears it after the finalizer. Decoding the pointer
+// before the swap is not enough: the compiler moves the decode after it, so a thread stopped in between
+// holds only the encoded address and the object is freed (T-073: 1 run in 300 under stress on threads,
+// nearly every run with a spin after the swap; the stack scan itself is sound).
 func dequeueFinalizer() (*finalizerEntry, unsafe.Pointer) {
 	for {
 		n := finalizerPending.Load()
