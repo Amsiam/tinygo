@@ -339,6 +339,7 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 		th.cursor = p + total
 		obj := immixInit(th, p, total, hdr, lay, size)
 		immixLeave(th)
+		immixFinalizerWake()
 		return obj
 	}
 	if total <= immixMaxSmall {
@@ -359,6 +360,7 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 		th.ovfCursor = p + total
 		obj := immixInit(th, p, total, hdr, lay, size)
 		immixLeave(th)
+		immixFinalizerWake()
 		return obj
 	}
 	return immixAllocLarge(th, total, lay, size)
@@ -551,6 +553,7 @@ func immixAllocLarge(th *immixThread, total, lay, size uintptr) unsafe.Pointer {
 	th.bytes += uint64(total)
 	th.count++
 	immixLeave(th)
+	immixFinalizerWake()
 	return unsafe.Pointer(addr + 16)
 }
 
@@ -563,9 +566,6 @@ func allocManual(size uintptr) unsafe.Pointer {
 func free(ptr unsafe.Pointer) {}
 
 func freeTaskStack(addr uintptr) {}
-
-// SetFinalizer is accepted but finalizers never run in L0.
-func SetFinalizer(obj interface{}, finalizer interface{}) {}
 
 // setHeapEnd is called by growHeap in runtime_unix.go, which this collector never uses.
 func setHeapEnd(newHeapEnd uintptr) {}
@@ -590,6 +590,7 @@ func GC() {
 	lxrRequestTrace()
 	immixCollect()
 	gcLock.Unlock()
+	immixFinalizerWake()
 }
 
 // immixCollect runs a stop-the-world, non-moving collection. Called with gcLock held.
@@ -614,6 +615,7 @@ func immixCollect() {
 	immixAfterFlush()
 	immixPinThreadRegions()
 	immixDrain()
+	immixScanFinalizers() // before the sweep: keeps objects whose finalizer is due (T-058)
 	immixVerify()
 	immixSweep()
 	gcResumeWorld()

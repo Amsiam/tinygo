@@ -1,4 +1,4 @@
-//go:build (gc.conservative || gc.precise || gc.boehm) && !scheduler.none && !scheduler.tasks && !scheduler.asyncify
+//go:build (gc.conservative || gc.precise || gc.boehm || (gc.immix && !gc.lxr)) && !scheduler.none && !scheduler.tasks && !scheduler.asyncify
 
 package runtime
 
